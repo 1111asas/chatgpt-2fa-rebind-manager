@@ -1,0 +1,11 @@
+# 隐私数据：账号仓库、2FA 密钥、导出文件、设置、队列、截图等（绝不要提交）
+data/
+*.log
+_rescue*
+_server.*
+debug.png
+
+# 依赖与系统文件
+node_modules/
+Thumbs.db
+.DS_Store
