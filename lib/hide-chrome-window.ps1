@@ -1,8 +1,6 @@
 ﻿# 常驻的「隐藏自动化 Chrome 窗口」守护（从任务栏 / Alt-Tab 里也看不到）。
-# 由 Node（lib/browser.js）在服务启动时拉起并常驻，每 ~25ms 扫一遍顶层窗口：
-#   - 位置在屏幕左侧很远处（left < -10000）的可见窗口
-#   - 或者属于「自动化 Chrome 进程」（命令行带 --window-position=-32000）
-# 只处理上述窗口，不会动用户自己的 Chrome / 其它程序。
+# 由 Node（lib/browser.js）启动。只允许处理该父进程直接启动的指定 Chrome 进程。
+# Windows 会把普通最小化窗口放到 (-32000, -32000)，不能用窗口坐标判断归属。
 # 输出：READY（编译完成）/ HIDDEN n（这一轮藏了 n 个窗口）
 # 父进程（Node）退出后自己结束。
 param(
@@ -17,10 +15,8 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 public class WinHideWatch {
-  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -30,16 +26,15 @@ public class WinHideWatch {
   public const int WS_EX_TOOLWINDOW = 0x00000080;
   public const int WS_EX_APPWINDOW = 0x00040000;
   public static int Hide(int[] pids) {
+    if (pids == null || pids.Length == 0) return 0;
     HashSet<uint> set = new HashSet<uint>();
-    if (pids != null) foreach (int p in pids) set.Add((uint)p);
+    foreach (int p in pids) set.Add((uint)p);
     int n = 0;
     EnumWindows((h, l) => {
       if (!IsWindowVisible(h)) return true;
-      RECT r;
-      if (!GetWindowRect(h, out r)) return true;
       uint pid;
       GetWindowThreadProcessId(h, out pid);
-      if (r.L < -10000 || set.Contains(pid)) {
+      if (set.Contains(pid)) {
         int ex = GetWindowLong(h, GWL_EXSTYLE);
         ex = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
         SetWindowLong(h, GWL_EXSTYLE, ex);
@@ -56,8 +51,10 @@ public class WinHideWatch {
 Write-Output 'READY'
 
 function Get-AutoChromePids {
+  if ($ParentPid -le 0) { return }
   $list = New-Object System.Collections.Generic.List[int]
   foreach ($p in (Get-CimInstance Win32_Process -Filter "Name='chrome.exe'")) {
+    if ($p.ParentProcessId -ne $ParentPid) { continue }
     if ($p.CommandLine -and ($p.CommandLine -like '*--window-position=-32000*')) { $list.Add([int]$p.ProcessId) }
   }
   return $list.ToArray()
@@ -77,7 +74,7 @@ $nextParent = 1000
 while ($true) {
   $now = [int]$sw.ElapsedMilliseconds
 
-  # 每 2 秒刷新一次「自动化 Chrome」进程表（按命令行里的 --window-position=-32000 识别）
+  # 每 5 秒刷新一次进程列表。
   if ($now -ge $nextCim) {
     $nextCim = $now + 5000
     $pids = Get-AutoChromePids

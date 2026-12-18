@@ -89,6 +89,9 @@ Windows 10/11 · Node.js 18+ · 本机已安装 Google Chrome。网络需要能�
 
 ## 安装
 
+> [!WARNING]
+> **使用 v1.0.0 的用户请升级到 v1.0.1 或更新版本。** 旧版可能让其他软件在最小化时从任务栏消失，或在屏幕底部留下小色条。先关闭旧版服务，再更新项目文件。保留原来的 `data/` 目录。如果图标仍未恢复，请先保存工作，再注销并重新登录 Windows。
+
 从 [Releases](https://github.com/tswawa/chatgpt-2fa-session-manager/releases/latest) 下载 zip 解压，或者直接 clone 本仓库，然后双击 `start.bat`。第一次运行会自动执行 `npm install`，接着打开 <http://127.0.0.1:8787>。
 
 也可以手动运行：
@@ -117,7 +120,7 @@ node server.js
 - 改 2FA 用接口：登录成功后，同一页面里的 accessToken 依次调用 `mfa_info` → `mfa/enroll` → `mfa/user/activate_enrollment`。`mfa/enroll` 返回新密钥和 session_id，用新密钥生成验证码激活；新验证器生效后旧的自动被替换，所以不需要先移除旧验证器
 - 退出会话走设置页的「活动会话」，逐个点击其他会话的「退出登录」并确认，不点「全部登出」
 - 浏览器是 Playwright 驱动的系统 Chrome（`channel: 'chrome'`），每次用内存里的无痕 context，不写 cookie；启动参数去掉了 `--enable-automation`，并隐藏 `navigator.webdriver`
-- 自动化 Chrome 窗口移到屏幕外（`--window-position=-32000,-32000`），同时有一个常驻 PowerShell 守护进程每 25ms 扫一次顶层窗口，发现离屏窗口就立刻隐藏并设成 tool window，任务栏和 Alt-Tab 里都看不到它
+- Windows 会把普通最小化窗口移到屏幕外。自 v1.0.1 起，窗口守护不再根据屏幕坐标隐藏窗口，只允许处理当前服务直接启动且符合指定启动参数的 Chrome 进程。
 - `lib/windows-guard.js`：Chrome 在全新 profile 上会拿空密码调用一次 `LogonUser`，Windows 会记一条失败登录，累计 10 次会锁账户。程序在 Playwright 建出临时 profile 后写入 `password_manager.os_password_blank=false`，让 Chrome 跳过这次探测；启动前后还会各读一次 `BadPasswordAttempts` 确认计数没涨
 - 2FA 支持直接用密钥，也可以配置「2FA 网站」：程序会打开网站、填密钥，从页面读出 6 位码
 
