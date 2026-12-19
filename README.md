@@ -1,18 +1,40 @@
-# ChatGPT 2FA Session Manager
+# ChatGPT 2FA & Email Rebind Manager
 
-Windows 本地工具。给一个 ChatGPT 账号的邮箱、密码和当前 2FA 密钥，程序用系统 Chrome 登录，换上一个新的 TOTP 验证器，再逐个退出其他会话。新密钥留在本机账号仓库里，之后可以继续做 Codex 回传，或者导出成 sub2api 的导入文件。
+> 基于 [tswawa/chatgpt-2fa-session-manager](https://github.com/tswawa/chatgpt-2fa-session-manager)（MIT License）二次开发；邮箱换绑接口流程与 Outlook / Hotmail 自动接码逻辑参考自 [sky20161212/chatgpt-account-console](https://github.com/sky20161212/chatgpt-account-console)（MIT License）。完整版权与致谢见文末 [致谢与开源协议](#致谢与开源协议)。
 
-[![GitHub Stars](https://img.shields.io/github/stars/tswawa/chatgpt-2fa-session-manager?style=flat&logo=github)](https://github.com/tswawa/chatgpt-2fa-session-manager/stargazers)
-[![GitHub Forks](https://img.shields.io/github/forks/tswawa/chatgpt-2fa-session-manager?style=flat&logo=github)](https://github.com/tswawa/chatgpt-2fa-session-manager/forks)
-[![GitHub Issues](https://img.shields.io/github/issues/tswawa/chatgpt-2fa-session-manager?style=flat&logo=github)](https://github.com/tswawa/chatgpt-2fa-session-manager/issues)
+Windows 本地工具。给一个 ChatGPT 账号的邮箱、密码和当前 2FA 密钥，程序用系统 Chrome 的内存无痕会话登录，支持 **单账号/批量换绑邮箱（手动填码或 Outlook / Hotmail OAuth2 自动接码）**、**更换 TOTP 验证器**、**逐个退出其他会话**、**Codex 回传** 和 **sub2api 导出**。遇到 Cloudflare 人机验证时可直接在右侧内嵌画面中手动点击通过。
+
+[![GitHub Stars](https://img.shields.io/github/stars/1111asas/chatgpt-2fa-rebind-manager?style=flat&logo=github)](https://github.com/1111asas/chatgpt-2fa-rebind-manager/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/1111asas/chatgpt-2fa-rebind-manager?style=flat&logo=github)](https://github.com/1111asas/chatgpt-2fa-rebind-manager/forks)
+[![GitHub Issues](https://img.shields.io/github/issues/1111asas/chatgpt-2fa-rebind-manager?style=flat&logo=github)](https://github.com/1111asas/chatgpt-2fa-rebind-manager/issues)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)](#运行要求)
 
-[功能介绍](#功能介绍) · [运行要求](#运行要求) · [安装](#安装) · [使用](#使用) · [工作原理](#工作原理) · [数据目录](#数据目录) · [文件结构](#文件结构) · [问题反馈](#问题反馈)
+[本版新增与修复](#本版新增与修复) · [功能介绍](#功能介绍) · [运行要求](#运行要求) · [安装](#安装) · [使用](#使用) · [工作原理](#工作原理) · [数据目录](#数据目录) · [文件结构](#文件结构) · [致谢与开源协议](#致谢与开源协议)
 
 ![单账号改 2FA](docs/screenshots/overview.png)
 
-<sub>截图里的账号、密钥和会员信息都是占位演示数据。</sub>
+<sub>截图来自上游项目，账号、密钥和会员信息均为占位演示数据。</sub>
+
+## 本版新增与修复
+
+相比上游 `tswawa/chatgpt-2fa-session-manager` v1.0.1，本仓库新增/修复：
+
+- **单账号无痕 Chrome 换绑邮箱**（顶部「换绑邮箱」页签）
+  - 复用真实 Chrome 无痕窗口登录（遇到 Cloudflare 可在右侧画面直接手动点击通过），在已登录页面内依次调用 `change_email/eligibility` → `begin` → `verify`；
+  - 同时支持 **手动填码** 和 **自动接码**：直接将 `新邮箱----密码----clientId----refreshToken`（4 段）或 `新邮箱----clientId----refreshToken`（3 段）粘贴进新邮箱框，自动拆分并轮询 `mail.leadbee.cn`（`/api/imap` 失败回退 `/api/graph`）；
+  - 可选勾选 **「换绑成功后紧接着更换 2FA 并退出其他会话」**（复用同一浏览器会话）；自动取码超时或校验失败时保留浏览器，可点「自动拉取验证码」或手动填码重试；
+  - 换绑成功后自动迁移 `data/accounts.json`、`data/2fa-<新邮箱>.txt`、`data/exports.json` 并写入 `data/rebind-history.json`（不存明文密码）。
+- **批量换绑邮箱队列（自动接码）**
+  - 「换绑邮箱」页签内切换 **「批量换绑队列（自动接码）」**（原「批量队列」标题栏右侧亦提供快捷跳转）；
+  - 支持从仓库一键导入旧账号，与右侧新邮箱接码池按行 **1:1 严格配对**（数量不一致或格式错误会直接拦截，防止错位）；
+  - 支持 **1–5 路无痕 Chrome 并发**，可选顺带更换 2FA（即使后续改 2FA 失败，已换绑的新邮箱仍会保留）；
+  - 右侧浏览器画面下拉框支持切换任意 `换绑 rb1..rb5` 槽位实时查看或手动过验证；
+  - 支持一键复制成功新账号（`新邮箱----密码----2FA`）和失败旧账号；密码与接码 Token 仅存内存，`/api/state` 不回传敏感字段。
+- **修复 Codex OAuth 导出失败与启动脚本问题**
+  - `lib/oauth.js`：换取 token 优先在当前已打开的 Chrome 页面内同源请求 `https://auth.openai.com/oauth/token`，自动复用系统代理 / PAC / TUN（**不写死任何代理端口**），瞬时网络错误自动重试 3 次，HTTP 4xx 不重试；
+  - `server.js`：补齐 `sleep` 引入，修复导出重试时报错 `sleep is not defined`；
+  - `start.bat`：改为纯 ASCII + CRLF 换行（避免 `cmd.exe` 在 `chcp 65001` 下解析中文行截断报错），并启用 `node --use-env-proxy server.js` 让 Node 兜底请求自动跟随环境变量代理。
 
 ## 功能介绍
 
@@ -92,13 +114,15 @@ Windows 10/11 · Node.js 18+ · 本机已安装 Google Chrome。网络需要能�
 > [!WARNING]
 > **使用 v1.0.0 的用户请升级到 v1.0.1 或更新版本。** 旧版可能让其他软件在最小化时从任务栏消失，或在屏幕底部留下小色条。先关闭旧版服务，再更新项目文件。保留原来的 `data/` 目录。如果图标仍未恢复，请先保存工作，再注销并重新登录 Windows。
 
-从 [Releases](https://github.com/tswawa/chatgpt-2fa-session-manager/releases/latest) 下载 zip 解压，或者直接 clone 本仓库，然后双击 `start.bat`。第一次运行会自动执行 `npm install`，接着打开 <http://127.0.0.1:8787>。
+从 [本仓库](https://github.com/1111asas/chatgpt-2fa-rebind-manager) clone 或下载 zip 解压，然后双击 `start.bat`。第一次运行会自动执行 `npm install`，接着打开 <http://127.0.0.1:8787>。
 
 也可以手动运行：
 
 ```sh
+git clone https://github.com/1111asas/chatgpt-2fa-rebind-manager.git
+cd chatgpt-2fa-rebind-manager
 npm install
-node server.js
+node --use-env-proxy server.js
 ```
 
 服务只监听 `127.0.0.1:8787`。`data/` 目录在第一次保存数据时自动创建。
@@ -136,6 +160,7 @@ data/
   exports.json        导出记录
   exports/            sub2api 导出文件
   2fa-<邮箱>.txt       每个账号的 2FA 文本备份
+  rebind-history.json 邮箱换绑记录（不保存明文密码）
   pending-enroll.json 激活前临时保存的新密钥，完成后删除
 ```
 
@@ -144,25 +169,30 @@ data/
 ## 文件结构
 
 ```
-start.bat                   一键启动（npm install + node server.js）
-server.js                   本地 HTTP 服务和任务状态
-public/index.html           界面（单页）
-lib/automation.js           登录、改 2FA、退出会话、Codex 回传、OAuth 导出
+start.bat                   一键启动（npm install + node --use-env-proxy server.js）
+server.js                   本地 HTTP 服务和任务状态（含单号/批量换绑邮箱接口）
+public/index.html           界面（单页，含「换绑邮箱」与「批量换绑队列」）
+lib/automation.js           登录、换绑邮箱、改 2FA、退出会话、Codex 回传、OAuth 导出
+lib/mail-otp.js             Outlook / Hotmail OAuth2 凭证解析与自动接码轮询
 lib/browser.js              无痕 Chrome 启动、窗口隐藏
 lib/hide-chrome-window.ps1  隐藏自动化 Chrome 窗口的 PowerShell 守护
 lib/windows-guard.js        Windows 登录失败计数防护
 lib/totp.js                 TOTP 生成
-lib/store.js                账号仓库、设置、队列
+lib/store.js                账号仓库、邮箱迁移、换绑历史、设置、队列
 lib/parse.js                账号行解析
 lib/sub2api.js              sub2api 导入 JSON 转换、会员信息提取
-lib/oauth.js                Codex OAuth（PKCE）和 token 交换
+lib/oauth.js                Codex OAuth（PKCE）和浏览器同源 token 交换
 docs/screenshots/           README 截图
 ```
 
 ## 问题反馈
 
-有 bug 或者建议可以提 [GitHub Issues](https://github.com/tswawa/chatgpt-2fa-session-manager/issues)。
+有 bug 或者建议可以提 [GitHub Issues](https://github.com/1111asas/chatgpt-2fa-rebind-manager/issues)。
 
-## License
+## 致谢与开源协议
 
-MIT. Copyright © 2026 tswawa.
+本项目采用 [MIT License](LICENSE) 开源，保留原项目完整提交历史与版权声明：
+
+- **上游基础项目**：[tswawa/chatgpt-2fa-session-manager](https://github.com/tswawa/chatgpt-2fa-session-manager) — MIT License, Copyright © 2026 tswawa。提供无痕 Chrome 登录、Windows 账户锁定防护、内嵌浏览器画面、TOTP 2FA 轮换、退出其他会话、账号仓库、Codex 回传与 sub2api 导出框架。
+- **邮箱换绑参考项目**：[sky20161212/chatgpt-account-console](https://github.com/sky20161212/chatgpt-account-console) — MIT License, Copyright © 2026 sky20161212。本项目 `change_email` 接口流程（`eligibility` → `begin` → `verify`）及 Outlook / Hotmail 自动取码逻辑（`mail.leadbee.cn` `imap`/`graph` 轮询）参考自其 `extras/gpt2fa/email_rebind.py`。
+- **本项目修改与新增**：MIT License, Copyright © 2026 1111asas。

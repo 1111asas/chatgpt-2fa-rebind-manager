@@ -258,6 +258,7 @@ dialog .head { overflow-wrap:anywhere }
   </div>
   <nav class="wrap" aria-label="主导航">
     <button data-view="single" aria-current="page"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>单账号</button>
+    <button data-view="rebind"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>换绑邮箱</button>
     <button data-view="queue"><svg viewBox="0 0 24 24"><path d="M8 5h13M8 12h13M8 19h13M3 5h.5M3 12h.5M3 19h.5"/></svg>批量队列</button>
     <button data-view="codex"><svg viewBox="0 0 24 24"><path d="m5 8 4-4M5 8l4 4M5 8h10a6 6 0 0 1 0 12H9"/></svg>Codex 回传</button>
     <button data-view="vault"><svg viewBox="0 0 24 24"><path d="M4 9v11h16V9M2 4h20v5H2zM10 13h4"/></svg>账号仓库</button>
@@ -312,9 +313,117 @@ dialog .head { overflow-wrap:anywhere }
         <small>保存在本机 data/accounts.json 和 data/2fa-&lt;邮箱&gt;.txt</small>
       </section>
     </div>
+    <div class="stack" data-page="rebind" hidden>
+      <section class="panel pad">
+        <div class="actions">
+          <button id="rbModeSingleBtn" class="primary small" type="button">单账号换绑</button>
+          <button id="rbModeBatchBtn" class="small" type="button">批量换绑队列（自动接码）</button>
+          <span class="note" style="margin-left:auto">支持 1–5 路无痕 Chrome 并发</span>
+        </div>
+      </section>
+      <div id="rbSingleWrap" class="stack">
+      <section id="rebindFormCard" class="panel">
+        <div class="head spread"><h2>换绑邮箱（无痕 Chrome）</h2><button class="text" data-view="vault">从仓库选择</button></div>
+        <div class="quick field">
+          <label for="rebindQuickInput">快捷粘贴</label>
+          <div class="row"><input type="password" id="rebindQuickInput" autocomplete="off" placeholder="旧邮箱----密码----当前2FA（或末尾再加 ----新邮箱）"><button id="rebindQuickFillBtn">填入表单</button></div>
+          <div class="note" id="rebindQuickMsg" role="status"></div>
+        </div>
+        <div class="pad stack">
+          <div class="field"><label for="rebindVaultPick">从仓库一键填充旧账号</label><select id="rebindVaultPick"><option value="">手动输入或从仓库选择</option></select></div>
+          <div class="fields">
+            <div class="field"><label for="rebindOldEmail">旧邮箱</label><input type="text" inputmode="email" id="rebindOldEmail" autocomplete="off" spellcheck="false" placeholder="old@example.com"></div>
+            <div class="field"><label for="rebindPassword">密码</label><input type="password" id="rebindPassword" autocomplete="off" placeholder="账号密码"></div>
+          </div>
+          <div class="fields">
+            <div class="field"><label for="rebindOldSecret">当前 2FA 密钥</label><input type="password" id="rebindOldSecret" autocomplete="off" placeholder="Base32 或 otpauth:// 链接（留空则用已保存 2FA 网站）"></div>
+            <div class="field"><label for="rebindNewEmail">新邮箱（可直接粘 3/4 段自动接码）</label><input type="text" id="rebindNewEmail" autocomplete="off" spellcheck="false" placeholder="new@hotmail.com----密码----clientId----refreshToken"></div>
+          </div>
+          <details id="rebindMailTokenDetails"><summary>新邮箱自动接码凭证（Outlook / Hotmail OAuth2，可选）</summary>
+            <div class="stack compact" style="margin-top:8px">
+              <div class="fields">
+                <div class="field"><label for="rebindMailClientId">clientId（GUID）</label><input type="text" id="rebindMailClientId" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000"></div>
+                <div class="field"><label for="rebindMailRefreshToken">refreshToken</label><input type="password" id="rebindMailRefreshToken" autocomplete="off" spellcheck="false" placeholder="M.C532_...（仅本次内存使用，不写入仓库）"></div>
+              </div>
+              <div class="note">支持直接粘贴 <code>邮箱----密码----clientId----refreshToken</code> 或 <code>邮箱----clientId----refreshToken</code> 到上方「新邮箱」框，会自动拆分填入。</div>
+            </div>
+          </details>
+          <div class="note" id="rebindMailModeHint" role="status">未填接码 Token，发码后将在本页手动填写验证码。</div>
+          <label class="mode"><input type="checkbox" id="rebindAlso2fa"><span>换绑成功后紧接着更换 2FA 并退出其他会话<br><small>复用同一个已登录的无痕 Chrome 会话，无需重新登录。</small></span></label>
+        </div>
+        <div class="foot stack compact">
+          <div class="actions"><button class="primary" id="rebindBeginBtn" disabled>开始换绑（登录并发送验证码）</button></div>
+          <div class="note" id="rebindHint">登录过程可在右侧浏览器画面实时查看；如弹出 Cloudflare 人机框，直接点击通过即可。</div>
+        </div>
+      </section>
+      <section class="panel pad stack compact" id="rebindVerifyCard" hidden>
+        <div class="spread"><h2 class="success">输入新邮箱验证码</h2><div class="actions"><button class="small" id="rebindAutoPullBtn" hidden>自动拉取验证码</button><button class="small" id="rebindResendBtn" disabled>重发验证码</button></div></div>
+        <div class="note" id="rebindTargetText"></div>
+        <div class="row"><input type="text" id="rebindCodeInput" autocomplete="off" spellcheck="false" placeholder="输入新邮箱收到的 6 位验证码"><button class="primary" id="rebindVerifyBtn" disabled>确认换绑</button></div>
+        <div class="note" id="rebindVerifyMsg" role="status">验证码已发送，如右侧画面弹出 Cloudflare 请先点击通过。</div>
+        <div class="note error" id="rebindVerifyError" role="alert" hidden></div>
+      </section>
+      <section class="panel pad stack compact" id="rebindResultCard" hidden>
+        <div class="spread"><h2 class="success">换绑完成</h2><button class="small" id="rebindCopyComboBtn">复制新账号（新邮箱----密码----2FA）</button></div>
+        <strong id="rebindResultSummary" class="break"></strong>
+        <div class="note" id="rebindResultNote">已更新本机 data/accounts.json、2fa-&lt;新邮箱&gt;.txt 与换绑历史。</div>
+        <div class="note error" id="rebindResultWarn" hidden></div>
+      </section>
+      <section class="panel" id="rebindHistoryCard">
+        <div class="head spread"><h2>最近换绑记录</h2><span class="note" id="rebindHistoryCount">0 条</span></div>
+        <div class="list" id="rebindHistoryList"><div class="empty">暂无换绑记录</div></div>
+      </section>
+      </div>
+      <div id="rbBatchWrap" class="stack" hidden>
+        <section class="panel" id="rbBatchAddCard">
+          <div class="head spread"><h2>批量配对添加（自动接码换绑）</h2><button class="text" id="rbBatchImportVaultBtn" type="button">从仓库导入全部账号</button></div>
+          <div class="pad stack compact">
+            <div class="fields">
+              <div class="field">
+                <label for="rbBatchOldText">旧账号列表（每行一个）</label>
+                <textarea id="rbBatchOldText" class="codeInput" rows="5" spellcheck="false" autocomplete="off" placeholder="旧邮箱1----密码1----2FA密钥1&#10;旧邮箱2----密码2----2FA密钥2"></textarea>
+              </div>
+              <div class="field">
+                <label for="rbBatchNewText">新邮箱接码池（每行一个，按行一一对应）</label>
+                <textarea id="rbBatchNewText" class="codeInput" rows="5" spellcheck="false" autocomplete="off" placeholder="新邮箱1----密码----clientId----refreshToken&#10;新邮箱2----clientId----refreshToken"></textarea>
+              </div>
+            </div>
+            <div class="spread">
+              <button id="rbBatchAddBtn" type="button" disabled>配对并加入批量队列</button>
+              <span class="note" id="rbBatchAddMsg" role="status"></span>
+            </div>
+            <div class="note">旧账号与新邮箱按行 1:1 配对；新邮箱必须包含 <code>clientId</code> 与 <code>refreshToken</code> 才能自动接码。</div>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="head spread">
+            <h2>批量换绑进度</h2>
+            <div class="actions">
+              <label class="row" style="gap:6px;font-size:13px"><span class="note">并发</span><select id="rbBatchConcurrency" aria-label="批量换绑并发数"><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></label>
+              <button class="primary" id="rbBatchStartBtn" type="button" disabled>开始批量换绑</button>
+              <button id="rbBatchStopBtn" type="button" disabled title="仅停止补位，已开始的继续完成">停止补位</button>
+            </div>
+          </div>
+          <div class="pad stack compact">
+            <label class="mode"><input type="checkbox" id="rbBatchAlso2fa"><span>换绑成功后紧接着更换 2FA 并退出其他会话<br><small>复用同一无痕 Chrome；即使后续改 2FA 失败，已换绑的新邮箱也会保留。</small></span></label>
+            <div class="spread"><strong id="rbBatchProgress">0 / 0</strong><span class="note" id="rbBatchPercent">0%</span></div>
+            <div id="rbBatchBar" class="qbar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="rbBatchBarFill"></i></div>
+            <div class="note" id="rbBatchSummary"></div>
+            <div class="note" id="rbBatchHint"></div>
+          </div>
+          <div class="list" id="rbBatchList"></div>
+          <div class="foot actions">
+            <button class="text quiet" id="rbBatchCopyOkBtn" type="button" disabled>复制成功账号</button>
+            <button class="text quiet" id="rbBatchCopyFailBtn" type="button" disabled>复制失败旧账号</button>
+            <button class="text quiet" id="rbBatchClearDoneBtn" type="button" disabled>清除已结束</button>
+            <button class="text danger" id="rbBatchClearAllBtn" type="button" disabled>清空队列</button>
+          </div>
+        </section>
+      </div>
+    </div>
     <div class="stack" data-page="queue" hidden>
       <section class="panel" id="queueCard">
-        <div class="head spread"><h2>批量添加</h2><button class="text" data-view="settings">2FA 网站设置</button></div>
+        <div class="head spread"><h2>批量添加</h2><div class="actions"><button class="text" id="gotoBatchRebindBtn" type="button">批量换绑邮箱 →</button><button class="text" data-view="settings">2FA 网站设置</button></div></div>
         <div class="pad stack compact">
           <div class="field"><label for="queueText">每行一个账号</label><textarea id="queueText" class="codeInput" rows="4" spellcheck="false" autocomplete="off" placeholder="邮箱----密码----当前 2FA 密钥&#10;邮箱----密码（需配置 2FA 网站）"></textarea></div>
           <div class="spread"><button id="queueAddBtn" disabled>添加到队列</button><span class="note" id="queueMsg" role="status"></span></div>
@@ -482,12 +591,14 @@ dialog .head { overflow-wrap:anywhere }
 const $ = id => document.getElementById(id);
 const all = selector => Array.from(document.querySelectorAll(selector));
 const stepLabels = {login:'登录',security:'检查 MFA',mfa:'激活新验证器',save:'保存新密钥',logoutother:'退出其他会话',codex:'Codex 回传（可选）'};
-const phaseLabels = {idle:'空闲',phase1:'修改中',ready:'待回传',codex:'回传中',done:'已完成',error:'出错',cancelled:'已取消',queue:'队列运行中',expired:'已过期'};
+const phaseLabels = {idle:'空闲',phase1:'修改中',ready:'待回传',codex:'回传中',done:'已完成',error:'出错',cancelled:'已取消',queue:'队列运行中',expired:'已过期',rebind_running:'换绑中',rebind_code:'待填验证码',rebind_done:'换绑完成'};
 const itemLabels = {pending:'等待',running:'改 2FA 中',waiting:'待回传',exporting:'导出中',codex:'回传中',returned:'已回传',consumed:'已导出',failed:'失败',expired:'已过期'};
 const workerLabels = {running:'改 2FA 中',ready:'待回传',exporting:'导出中',codex:'回传中',error:'出错'};
 const phaseTextExtra = {expired:'已过期（浏览器已自动关闭）'};
 const emptyQueue = {items:[],workers:[],active:0,limit:5,total:0,pending:0,inProgress:0,waiting:0,codex:0,consumed:0,failed:0,expired:0,returned:0};
-let state = {phase:'idle',steps:{},logs:[],queue:emptyQueue,quota:{available:[],used:[]},limits:{queueSlots:5,exportSlots:5,keepAliveMinutes:30},export:null,deadline:0,remainingMs:0};
+const emptyRebindBatch = {running:false,stopRequested:false,concurrency:2,alsoChange2fa:false,active:0,total:0,pending:0,inProgress:0,done:0,failed:0,workers:[],items:[]};
+let state = {phase:'idle',steps:{},logs:[],queue:emptyQueue,quota:{available:[],used:[]},limits:{queueSlots:5,exportSlots:5,keepAliveMinutes:30},export:null,rebind:{stage:'idle',oldEmail:'',newEmail:'',alsoChange2fa:false,autoMail:false,message:'',error:'',newSecret:'',history:[]},rebindBatch:emptyRebindBatch,deadline:0,remainingMs:0};
+let rebindSubMode = 'single', rebindBatchSig = '';
 let online = false, view = 'single', firstState = true, command = '', savingSite = false, siteReady = false;
 let savedUrl = '', toastTimer = 0, pollTimer = 0, pollVersion = 0;
 let accounts = [], vaultReady = false, vaultError = '', vaultVersion = 0;
@@ -562,7 +673,8 @@ function navigate(page, scroll = true) {
   if (activeTab && activeTab.parentElement.scrollWidth > activeTab.parentElement.clientWidth) {
     activeTab.scrollIntoView({block:'nearest',inline:'nearest'});
   }
-  $('workspace').hidden = !['single','queue','codex'].includes(view);
+  $('workspace').hidden = !['single','rebind','queue','codex'].includes(view);
+  if (view === 'rebind') { renderRebindVaultPick(); renderRebind(); }
   if (view === 'vault') { renderVault(); loadVault(); }
   if (view === 'export') { renderSelection(); loadExportStatus(); }
   if (view === 'logs' && $('followLogs').checked) $('log').scrollTop = $('log').scrollHeight;
@@ -573,16 +685,47 @@ function navigate(page, scroll = true) {
 }
 all('[data-view]').forEach(button => button.onclick = () => navigate(button.dataset.view));
 function controls() {
-  const s = state, q = s.queue, busy = !!command || !online || deleting;
+  const s = state, q = s.queue, rbQ = s.rebindBatch || emptyRebindBatch, busy = !!command || !online || deleting;
   const sub = exporting || exportBusy || s.sub2ExportBusy;
-  const single = s.phase === 'phase1' || s.phase === 'codex' || s.codexBusy;
+  const rbBatchActive = !!(rbQ.running || rbQ.active > 0);
+  const single = s.phase === 'phase1' || s.phase === 'codex' || s.codexBusy || s.phase === 'rebind_running' || s.phase === 'rebind_code' || rbBatchActive;
   const blocksStart = busy || sub || single || q.running;
   const hasLogin = !!$('email').value.trim() && !!$('password').value;
   const old = $('oldSecret').value.trim();
   const canStart = hasLogin && !!(old || savedUrl);
-  const hasBrowser = s.browserOpen || q.active > 0;
+  const hasBrowser = s.browserOpen || q.active > 0 || rbQ.active > 0;
   const lockVault = !!(blocksStart || !vaultReady);
+  const blocked = !online ? '正在连接本机服务' : sub ? '导出进行中' : single ? '当前任务尚未结束' : '';
+  const queueBlock = q.running ? '队列运行中' : q.active ? '仍有队列槽位占用' : '';
   $('startBtn').disabled = !!(blocksStart || q.active || !canStart);
+  const rbOld = $('rebindOldEmail').value.trim(), rbPw = $('rebindPassword').value, rbSec = $('rebindOldSecret').value.trim(), rbNew = $('rebindNewEmail').value.trim();
+  const rbClientId = $('rebindMailClientId').value.trim(), rbRt = $('rebindMailRefreshToken').value.trim();
+  const rbHasAuto = !!(rbClientId && rbRt.length >= 20) || !!(rbNew && /-{4,}|\t|\|/.test(rbNew));
+  const rbCanBegin = !!rbOld && !!rbPw && !!rbNew && !!(rbSec || savedUrl);
+  const rbAwait = s.phase === 'rebind_code';
+  const rbServerAuto = !!(s.rebind && s.rebind.autoMail);
+  $('rebindBeginBtn').disabled = !!(blocksStart || q.active || !rbCanBegin);
+  $('rebindQuickFillBtn').disabled = !$('rebindQuickInput').value.trim();
+  $('rebindResendBtn').disabled = !!(busy || !rbAwait);
+  $('rebindAutoPullBtn').hidden = !(rbServerAuto || (rbClientId && rbRt.length >= 20));
+  $('rebindAutoPullBtn').disabled = !!(busy || !rbAwait);
+  $('rebindVerifyBtn').disabled = !!(busy || !rbAwait || !$('rebindCodeInput').value.trim());
+  text('rebindBeginBtn', command === '/api/rebind/begin' ? '提交中…' : rbHasAuto ? '开始全自动换绑（登录→发码→自动接码）' : '开始换绑（登录并发送验证码）');
+  text('rebindVerifyBtn', command === '/api/rebind/verify' ? '校验中…' : '确认换绑');
+  text('rebindMailModeHint', rbHasAuto ? '✓ 已识别自动接码凭证（clientId + refreshToken），发码后将自动收码并完成换绑。' : '未填接码 Token，发码后将在本页手动填写验证码。');
+  $('rebindMailModeHint').classList.toggle('success', rbHasAuto);
+  text('rebindHint', blocked || queueBlock || (!rbCanBegin ? '填写旧邮箱、密码、新邮箱，以及当前 2FA 密钥（或先配置 2FA 网站）。' : rbHasAuto ? '全自动模式：登录 → 发码 → 自动接码 → 换绑；如弹 Cloudflare 可直接在右侧点击。' : '登录过程可在右侧浏览器画面实时查看；如弹出 Cloudflare 人机框，直接点击通过即可。'));
+  $('rbBatchAddBtn').disabled = !!(busy || !$('rbBatchOldText').value.trim() || !$('rbBatchNewText').value.trim());
+  $('rbBatchImportVaultBtn').disabled = !accounts.some(a => a.password);
+  $('rbBatchStartBtn').disabled = !!(busy || sub || q.running || q.active > 0 || s.phase === 'phase1' || s.phase === 'codex' || s.codexBusy || s.phase === 'rebind_running' || s.phase === 'rebind_code' || rbBatchActive || !rbQ.pending);
+  $('rbBatchStopBtn').disabled = !!(busy || !rbQ.running || rbQ.stopRequested);
+  $('rbBatchConcurrency').disabled = !!(rbBatchActive);
+  $('rbBatchAlso2fa').disabled = !!(rbBatchActive);
+  $('rbBatchCopyOkBtn').disabled = !(rbQ.done > 0);
+  $('rbBatchCopyFailBtn').disabled = !(rbQ.failed > 0);
+  $('rbBatchClearDoneBtn').disabled = !!(busy || rbBatchActive || !(rbQ.done > 0 || rbQ.failed > 0));
+  $('rbBatchClearAllBtn').disabled = !!(busy || rbBatchActive || !(rbQ.total > 0));
+  text('rbBatchHint', rbQ.running ? (rbQ.stopRequested ? '已停止补位，等待当前槽位完成…' : `正在并发换绑（${rbQ.active} / ${rbQ.concurrency} 槽位）；右侧画面下拉框可切换任意槽位过 Cloudflare。`) : rbQ.pending ? `已配对 ${rbQ.pending} 条待执行，点击「开始批量换绑」启动。` : '先粘贴旧账号和新邮箱接码池，按行 1:1 配对加入队列。');
   $('quickSaveBtn').disabled = !!(busy || single || q.running || sub || !($('quickInput').value.trim() || hasLogin && old));
   $('quickFillBtn').disabled = !$('quickInput').value.trim();
   $('previewBtn').disabled = !old || !online || checkingSecret;
@@ -608,8 +751,6 @@ function controls() {
   for (const b of all('[data-picked]')) b.disabled = $('quotaPick').disabled;
   for (const b of all('[data-remove]')) b.disabled = !!busy;
   for (const b of all('input[name="sub2Mode"]')) b.disabled = !!sub;
-  const blocked = !online ? '正在连接本机服务' : sub ? '导出进行中' : single ? '当前任务尚未结束' : '';
-  const queueBlock = q.running ? '队列运行中' : q.active ? '仍有队列槽位占用' : '';
   text('singleHint', blocked || queueBlock || (!hasLogin ? '填写邮箱和密码。修改成功后会退出其他会话。' : !canStart ? '填写当前密钥，或先保存 2FA 网站地址。' : '将替换当前验证器并退出其他会话。'));
   text('siteHint', savedUrl ? '留空将使用已保存的 2FA 网站。' : '无密钥时请先配置取码网站。');
   text('queueHint', q.running ? (q.stopRequested ? '停止补位中，已开始的任务会继续。' : '待回传和出错的账号仍占用槽位。成功回传后自动补位。') : blocked || (q.active ? '已停止补位。清理记录前需释放占用的槽位。' : q.pending ? `最多并发 ${q.limit} 个槽位，成功回传后自动补位。` : q.waiting ? '有账号在等待回传。' : '添加待执行账号后即可开始。'));
@@ -623,17 +764,19 @@ function controls() {
 }
 function renderHeader() {
   const s = state, q = s.queue;
-  const busy = s.codexBusy || q.running || s.phase === 'phase1' || s.sub2ExportBusy;
+  const rbQ = s.rebindBatch || emptyRebindBatch;
+  const busy = s.codexBusy || q.running || rbQ.running || s.phase === 'phase1' || s.phase === 'rebind_running' || s.sub2ExportBusy;
   let status = phaseLabels[s.phase] || s.phase;
   if (!online) status = '连接中断';
   else if (s.sub2ExportBusy) status = '导出中';
   else if (s.codexBusy) status = '回传中';
+  else if (rbQ.running) status = rbQ.stopRequested ? '批量换绑停止中' : '批量换绑中';
   else if (q.running) status = q.stopRequested ? '停止中' : '队列运行中';
   else if (q.active && s.phase === 'idle') status = '保留槽位';
   text('status',status);
-  $('status').className = !online || s.phase === 'error' ? 'bad' : busy ? 'busy' : q.active ? 'warn' : 'ok';
-  text('slotCount',`${online ? q.active : '—'} / ${q.limit}`);
-  const queueMode = q.running || q.active || view === 'queue' && !s.codexBusy && s.phase !== 'phase1';
+  $('status').className = !online || s.phase === 'error' ? 'bad' : busy ? 'busy' : (q.active || rbQ.active || s.phase === 'rebind_code') ? 'warn' : 'ok';
+  text('slotCount',`${online ? (q.active + rbQ.active) : '—'} / ${rbQ.running ? rbQ.concurrency : q.limit}`);
+  const queueMode = q.running || q.active || view === 'queue' && !s.codexBusy && s.phase !== 'phase1' && s.phase !== 'rebind_running' && s.phase !== 'rebind_code';
   const callbackReady = !!s.codexCallback && s.steps.codex === 'done' && !s.codexBusy;
   let title = '填写账号信息', hint = '改完 2FA 后可保留浏览器 30 分钟（倒计时自动关闭），期间可做 Codex 回传或 sub2api 导出。';
   if (queueMode) {
@@ -642,15 +785,22 @@ function renderHeader() {
     if (!q.total) hint = `每行粘贴一个账号，最多并发 ${q.limit} 个槽位。`;
   } else if (s.phase === 'phase1') {
     title = '正在修改 2FA'; hint = s.email;
+  } else if (s.phase === 'rebind_running') {
+    title = '正在换绑邮箱'; hint = (s.rebind && s.rebind.message) || s.email;
+  } else if (s.phase === 'rebind_code') {
+    title = '等待输入新邮箱验证码'; hint = ((s.rebind && s.rebind.oldEmail) || s.email) + ' → ' + ((s.rebind && s.rebind.newEmail) || '') + ' · ' + fmtLeft(s.deadline) + ' 后超时关闭';
+  } else if (s.phase === 'rebind_done') {
+    title = '邮箱换绑完成'; hint = ((s.rebind && s.rebind.newEmail) || s.email) + ' · ' + fmtLeft(s.deadline) + ' 后自动关闭浏览器';
   } else if (s.phase === 'ready') {
     title = '2FA 已修改，浏览器保留中'; hint = s.email + ' · ' + fmtLeft(s.deadline) + ' 后自动关闭浏览器';
   } else if (s.phase === 'expired') {
-    title = '浏览器已自动关闭'; hint = (s.email || '') + ' 的 2FA 已改好并保存（保留倒计时结束）。';
+    title = '浏览器已自动关闭'; hint = (s.email || '') + ' 的任务已结束（保留倒计时已到）。';
   } else if (s.phase === 'cancelled') {
-    title = '任务已取消'; hint = '已保存的 2FA 新密钥不受影响。';
+    title = '任务已取消'; hint = '已保存的 2FA 新密钥或换绑记录不受影响。';
   } else if (s.phase === 'error') {
     title = '任务出错'; hint = s.browserOpen ? '可放大浏览器检查现场。' : '请检查运行日志。';
-  } else if (view === 'codex') { title = '选择额度并粘贴链接'; hint = '回调链接将在提交后显示。'; }
+  } else if (view === 'rebind') { title = '换绑邮箱（无痕 Chrome）'; hint = '输入旧号与新邮箱，登录后填写新邮箱验证码即可完成换绑。'; }
+  else if (view === 'codex') { title = '选择额度并粘贴链接'; hint = '回调链接将在提交后显示。'; }
   if (s.codexBusy) { title = '正在处理 Codex 链接'; hint = s.codexAccount; }
   else if (callbackReady && !queueMode) { title = '回传完成'; hint = s.codexAccount; }
   text('phaseText', title); text('phaseHint', hint);
@@ -696,6 +846,16 @@ function renderState(s) {
     if (vaultReady) renderVault();
   }
   if (s.newSecret !== previous.newSecret || s.queue.waiting !== previous.queue.waiting) loadVault();
+  const prevRbStage = (previous.rebind && previous.rebind.stage) || 'idle';
+  const nextRbStage = (s.rebind && s.rebind.stage) || 'idle';
+  if (nextRbStage !== prevRbStage && nextRbStage === 'done') loadVault();
+  if (firstState && view === 'single' && (s.phase === 'rebind_running' || s.phase === 'rebind_code')) navigate('rebind',false);
+  const prevRbDone = ((previous.rebindBatch && previous.rebindBatch.done) || 0);
+  const nextRbDone = ((s.rebindBatch && s.rebindBatch.done) || 0);
+  if (nextRbDone > prevRbDone) loadVault();
+  if (firstState && view === 'single' && s.rebindBatch && s.rebindBatch.running) { setRebindSubMode('batch'); navigate('rebind', false); }
+  renderRebind();
+  renderRebindBatch();
   if (s.sub2ExportBusy !== previous.sub2ExportBusy) {
     exportBusy = !!s.sub2ExportBusy;
     if (view === 'export' || exportBusy) loadExportStatus();
@@ -795,6 +955,249 @@ $('cancelBtn').onclick = () => {
 };
 $('copySecret').onclick = () => copy($('outSecret').textContent);
 $('copyCallback').onclick = () => copy($('outCallback').value);
+// 换绑邮箱（无痕 Chrome）
+let rebindHistorySig = '';
+function parseRebindQuickLine(raw) {
+  const parts = String(raw || '').trim().split(/\s*(?:-{4,}|\t+|\|)\s*/).map(x => x.trim());
+  const isMail = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+  if (parts.length === 4 && isMail(parts[0]) && parts[1] && isMail(parts[3])) {
+    const sec = parts[2].replace(/\s+/g,'').toUpperCase();
+    return { email: parts[0], password: parts[1], secret: /^[A-Z2-7]{16,}$/.test(sec) ? sec : parts[2], newEmail: parts[3] };
+  }
+  if (parts.length === 3 && isMail(parts[0]) && parts[1]) {
+    const sec = parts[2].replace(/\s+/g,'').toUpperCase();
+    if (!/^[A-Z2-7]{16,}$/.test(sec)) return null;
+    return { email: parts[0], password: parts[1], secret: sec, newEmail: '' };
+  }
+  return null;
+}
+function fillRebindForm(a) {
+  $('rebindOldEmail').value = a.email || '';
+  $('rebindPassword').value = a.password || '';
+  $('rebindOldSecret').value = a.secret || '';
+  if (a.newEmail !== undefined && a.newEmail) $('rebindNewEmail').value = a.newEmail;
+  $('rebindQuickInput').value = '';
+  message('rebindQuickMsg','已填入 ' + (a.email || ''));
+  controls();
+}
+function applyRebindQuickFill() {
+  const a = parseRebindQuickLine($('rebindQuickInput').value);
+  if (!a) return message('rebindQuickMsg','请检查格式：旧邮箱----密码----2FA，或末尾再加 ----新邮箱。',true);
+  fillRebindForm(a);
+}
+function renderRebindVaultPick() {
+  const sel = $('rebindVaultPick');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.replaceChildren(new Option('手动输入或从仓库选择', ''));
+  for (const a of accounts) {
+    if (!a.password) continue;
+    sel.add(new Option(a.email + (a.secret ? '' : '（无密钥）'), a.email));
+  }
+  if (prev && accounts.some(a => a.email === prev)) sel.value = prev;
+}
+function renderRebind() {
+  const rb = state.rebind || { stage: 'idle', history: [] };
+  const awaiting = state.phase === 'rebind_code' || rb.stage === 'verifying';
+  $('rebindVerifyCard').hidden = !awaiting;
+  if (awaiting) {
+    text('rebindTargetText', `正在换绑：${rb.oldEmail || state.email} → ${rb.newEmail || ''}`);
+    text('rebindVerifyMsg', rb.message || '验证码已发送，如右侧画面弹出 Cloudflare 请先点击通过。');
+    $('rebindVerifyError').hidden = !rb.error;
+    text('rebindVerifyError', rb.error || '');
+  }
+  const done = rb.stage === 'done' && !!rb.newEmail;
+  $('rebindResultCard').hidden = !done;
+  if (done) {
+    text('rebindResultSummary', `${rb.oldEmail} → ${rb.newEmail}` + (rb.newSecret ? '（已同步更换 2FA）' : ''));
+    $('rebindResultWarn').hidden = !rb.error;
+    text('rebindResultWarn', rb.error || '');
+  }
+  const hist = Array.isArray(rb.history) ? rb.history : [];
+  const sig = JSON.stringify(hist);
+  if (sig !== rebindHistorySig) {
+    rebindHistorySig = sig;
+    text('rebindHistoryCount', hist.length + ' 条');
+    $('rebindHistoryList').innerHTML = hist.map(h =>
+      `<div class="item"><span class="tag ok">${h.changed2fa ? '换邮+2FA' : '已换邮'}</span><div class="grow"><strong>${esc(h.oldEmail)} → ${esc(h.newEmail)}</strong><div class="note">${esc(stamp(h.at,true))}</div></div></div>`
+    ).join('') || '<div class="empty">暂无换绑记录</div>';
+  }
+}
+$('rebindQuickFillBtn').onclick = applyRebindQuickFill;
+$('rebindQuickInput').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); applyRebindQuickFill(); } };
+$('rebindQuickInput').addEventListener('paste', () => setTimeout(() => { if (parseRebindQuickLine($('rebindQuickInput').value)) applyRebindQuickFill(); }, 0));
+$('rebindVaultPick').onchange = () => {
+  const pick = $('rebindVaultPick').value;
+  if (!pick) return;
+  const a = accounts.find(x => x.email === pick);
+  if (a) fillRebindForm(a);
+};
+function trySplitNewMailField() {
+  const raw = $('rebindNewEmail').value.trim();
+  if (!raw || !/(?:-{4,}|\t|\|)/.test(raw)) return;
+  const parts = raw.split(/\s*(?:-{4,}|\t+|\|)\s*/).map(x => x.trim());
+  const isMail = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+  const isGuid = v => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v);
+  if (parts.length === 4 && isMail(parts[0]) && isGuid(parts[2]) && parts[3].length >= 20) {
+    $('rebindNewEmail').value = parts[0].toLowerCase();
+    $('rebindMailClientId').value = parts[2];
+    $('rebindMailRefreshToken').value = parts[3];
+    $('rebindMailTokenDetails').open = true;
+    toast('已自动识别并拆分新邮箱接码凭证');
+  } else if (parts.length === 3 && isMail(parts[0]) && isGuid(parts[1]) && parts[2].length >= 20) {
+    $('rebindNewEmail').value = parts[0].toLowerCase();
+    $('rebindMailClientId').value = parts[1];
+    $('rebindMailRefreshToken').value = parts[2];
+    $('rebindMailTokenDetails').open = true;
+    toast('已自动识别并拆分新邮箱接码凭证');
+  }
+}
+$('rebindNewEmail').addEventListener('paste', () => setTimeout(() => { trySplitNewMailField(); controls(); }, 0));
+for (const id of ['rebindQuickInput','rebindOldEmail','rebindPassword','rebindOldSecret','rebindNewEmail','rebindMailClientId','rebindMailRefreshToken','rebindCodeInput']) {
+  $(id).addEventListener('input', () => {
+    if (id === 'rebindNewEmail') trySplitNewMailField();
+    if (id !== 'rebindCodeInput' && id !== 'rebindNewEmail' && id !== 'rebindMailClientId' && id !== 'rebindMailRefreshToken') message('rebindQuickMsg','');
+    controls();
+  });
+}
+$('rebindBeginBtn').onclick = () => {
+  trySplitNewMailField();
+  const body = {
+    email: $('rebindOldEmail').value.trim(),
+    password: $('rebindPassword').value,
+    oldSecret: $('rebindOldSecret').value.trim(),
+    newEmail: $('rebindNewEmail').value.trim(),
+    newMailClientId: $('rebindMailClientId').value.trim(),
+    newMailRefreshToken: $('rebindMailRefreshToken').value.trim(),
+    alsoChange2fa: !!$('rebindAlso2fa').checked,
+  };
+  if (!body.email || !body.password || !body.newEmail) return toast('请填写旧邮箱、密码和新邮箱。', true);
+  if (body.email.toLowerCase() === body.newEmail.toLowerCase()) return toast('新邮箱不能与旧邮箱相同。', true);
+  const auto = !!(body.newMailClientId && body.newMailRefreshToken.length >= 20);
+  const tip = (auto ? '\n将自动拉取新邮箱验证码并提交完成换绑。' : '\n发码后请在本页手动填写验证码。') +
+    (body.alsoChange2fa ? '\n换绑成功后还会紧接着更换 2FA 并退出其他会话。' : '');
+  if (!confirm(`确认将 ${body.email} 换绑到 ${body.newEmail}？${tip}` + (state.browserOpen ? '\n将先关闭当前保留的浏览器。' : ''))) return;
+  $('rebindCodeInput').value = '';
+  act('/api/rebind/begin', body, () => toast(auto ? '已启动全自动换绑（登录→发码→自动接码）' : '已启动无痕 Chrome 登录并准备发送验证码'));
+};
+$('rebindAutoPullBtn').onclick = () => {
+  const body = {
+    newMailClientId: $('rebindMailClientId').value.trim(),
+    newMailRefreshToken: $('rebindMailRefreshToken').value.trim(),
+  };
+  act('/api/rebind/poll-mail', body, r => {
+    if (r.error) toast('邮箱换绑成功，但顺带改 2FA 失败', true);
+    else toast('已自动接码并完成换绑：' + r.newEmail);
+    loadVault();
+  });
+};
+$('rebindResendBtn').onclick = () => {
+  act('/api/rebind/resend', {}, () => toast('已重新发送验证码到新邮箱'));
+};
+$('rebindVerifyBtn').onclick = () => {
+  const code = $('rebindCodeInput').value.trim();
+  if (!code) return toast('请填写新邮箱收到的验证码。', true);
+  act('/api/rebind/verify', { code }, r => {
+    $('rebindCodeInput').value = '';
+    if (r.error) toast('邮箱换绑成功，但顺带改 2FA 失败', true);
+    else toast('换绑成功：' + r.newEmail);
+    loadVault();
+  });
+};
+$('rebindCodeInput').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing && !$('rebindVerifyBtn').disabled) { e.preventDefault(); $('rebindVerifyBtn').click(); } };
+$('rebindCopyComboBtn').onclick = () => {
+  const rb = state.rebind || {};
+  const rec = accounts.find(a => emailKey(a.email) === emailKey(rb.newEmail || ''));
+  const mail = (rec && rec.email) || rb.newEmail || '';
+  const pw = (rec && rec.password) || $('rebindPassword').value || '';
+  const sec = rb.newSecret || (rec && rec.secret) || $('rebindOldSecret').value.trim() || '';
+  if (!mail) return;
+  copy([mail, pw, sec].join('----'));
+};
+// 批量换绑邮箱队列
+function setRebindSubMode(mode) {
+  rebindSubMode = mode === 'batch' ? 'batch' : 'single';
+  $('rbSingleWrap').hidden = rebindSubMode !== 'single';
+  $('rbBatchWrap').hidden = rebindSubMode !== 'batch';
+  $('rbModeSingleBtn').classList.toggle('primary', rebindSubMode === 'single');
+  $('rbModeBatchBtn').classList.toggle('primary', rebindSubMode === 'batch');
+}
+$('rbModeSingleBtn').onclick = () => setRebindSubMode('single');
+$('rbModeBatchBtn').onclick = () => setRebindSubMode('batch');
+$('gotoBatchRebindBtn').onclick = () => { setRebindSubMode('batch'); navigate('rebind'); };
+$('rbBatchImportVaultBtn').onclick = () => {
+  const lines = accounts.filter(a => a.password).map(a => [a.email, a.password, a.secret || ''].join('----'));
+  if (!lines.length) return toast('仓库里没有带密码的账号', true);
+  $('rbBatchOldText').value = lines.join('\n');
+  message('rbBatchAddMsg', `已从仓库填入 ${lines.length} 个账号，请在右侧填入对应数量的新邮箱接码凭证。`);
+  controls();
+};
+for (const id of ['rbBatchOldText', 'rbBatchNewText']) {
+  $(id).addEventListener('input', () => { message('rbBatchAddMsg', ''); controls(); });
+}
+$('rbBatchAddBtn').onclick = () => {
+  const oldText = $('rbBatchOldText').value.trim();
+  const newText = $('rbBatchNewText').value.trim();
+  if (!oldText || !newText) return toast('请同时填写旧账号列表和新邮箱接码池。', true);
+  act('/api/rebind/batch/add', { oldText, newText }, j => {
+    message('rbBatchAddMsg', `已配对新增 ${j.added} 对` + (j.skipped ? `，跳过重复/同邮 ${j.skipped} 对` : ''));
+    $('rbBatchOldText').value = '';
+    $('rbBatchNewText').value = '';
+    toast(`已加入 ${j.added} 对批量换绑任务`);
+  });
+};
+$('rbBatchStartBtn').onclick = () => {
+  const rbQ = state.rebindBatch || emptyRebindBatch;
+  const concurrency = Number($('rbBatchConcurrency').value) || 2;
+  const alsoChange2fa = !!$('rbBatchAlso2fa').checked;
+  const msg = `将并发 ${concurrency} 路启动批量换绑邮箱（共 ${rbQ.pending} 对待执行）` +
+    (alsoChange2fa ? '\n且每对换绑完成后紧接着更换 2FA 并退出其他会话。' : '') + '\n确认开始？';
+  if (!confirm(msg)) return;
+  act('/api/rebind/batch/start', { concurrency, alsoChange2fa }, () => toast('已启动批量换绑邮箱队列'));
+};
+$('rbBatchStopBtn').onclick = () => act('/api/rebind/batch/stop', {}, () => toast('已请求停止补位，已开始的将继续完成。'));
+$('rbBatchClearDoneBtn').onclick = () => { if (confirm('清除已成功和失败的批量换绑记录？')) act('/api/rebind/batch/clear', { mode: 'done' }); };
+$('rbBatchClearAllBtn').onclick = () => { if (confirm('清空全部批量换绑记录？已换绑完成的仓库数据不受影响。')) act('/api/rebind/batch/clear', { mode: 'all' }); };
+async function copyRbBatchExport(kind) {
+  try {
+    const r = await request('/api/rebind/batch/export?kind=' + encodeURIComponent(kind));
+    if (!r.count || !r.text) return toast(kind === 'ok' ? '暂无成功的记录' : '暂无失败的记录', true);
+    await copy(r.text);
+    toast(`已复制 ${r.count} 条${kind === 'ok' ? '成功新账号' : '失败旧账号'}`);
+  } catch (e) { toast(e.message, true); }
+}
+$('rbBatchCopyOkBtn').onclick = () => copyRbBatchExport('ok');
+$('rbBatchCopyFailBtn').onclick = () => copyRbBatchExport('failed');
+$('rbBatchList').onclick = e => {
+  const btn = e.target.closest('[data-rb-remove]');
+  if (!btn) return;
+  const id = btn.dataset.rbRemove;
+  act('/api/rebind/batch/remove', { id });
+};
+function renderRebindBatch() {
+  const q = state.rebindBatch || emptyRebindBatch;
+  const sig = JSON.stringify(q);
+  if (rebindBatchSig === sig) return;
+  rebindBatchSig = sig;
+  const finished = (q.done || 0) + (q.failed || 0);
+  const pct = q.total ? Math.round(finished * 100 / q.total) : 0;
+  text('rbBatchProgress', `已结束 ${finished} / ${q.total}`);
+  text('rbBatchPercent', pct + '%');
+  $('rbBatchBar').setAttribute('aria-valuenow', pct);
+  $('rbBatchBarFill').style.width = pct + '%';
+  text('rbBatchSummary', `等待 ${q.pending}　换绑中 ${q.inProgress}　成功 ${q.done}　失败 ${q.failed}　槽位 ${q.active}/${q.concurrency}`);
+  const labels = { pending: '等待', running: '换绑中', done: '成功', failed: '失败' };
+  const colors = { pending: '', running: 'busy', done: 'ok', failed: 'bad' };
+  $('rbBatchList').innerHTML = (q.items || []).map(it => {
+    const meta = [it.slot ? '槽位 ' + it.slot : '', it.stage || ''].filter(Boolean).join(' · ');
+    return `<div class="item"><span class="tag ${colors[it.status] || ''}">${esc(labels[it.status] || it.status)}</span>
+      <div class="grow"><strong>${esc(it.email)} → ${esc(it.newEmail)}</strong>
+      <div class="note">${esc(meta)}</div>
+      ${it.error ? `<div class="note error">${esc(it.error)}</div>` : ''}
+      ${it.warn ? `<div class="note" style="color:var(--amber)">${esc(it.warn)}</div>` : ''}</div>
+      ${it.status === 'running' ? '' : `<button class="text danger small" data-rb-remove="${esc(it.id)}">移除</button>`}</div>`;
+  }).join('') || '<div class="empty"><strong>队列为空</strong>在上方分别粘贴旧账号和新邮箱接码池，点击「配对并加入批量队列」。</div>';
+}
 // 队列与额度使用服务端快照，不在页面推算额度扣减或槽位释放。
 function renderQueue(q) {
   const sig = JSON.stringify(q);
@@ -887,7 +1290,7 @@ $('codexBtn').onclick = () => {
   });
 };
 // 浏览器画面。切换账号或槽位前丢弃旧图、延时滚轮和未发送的输入。
-let browserSelectedSlot = 0, frameKey = '', frameGen = 0, frameTimer = 0, frameUrl = '', slotSignature = '';
+let browserSelectedSlot = '', frameKey = '', frameGen = 0, frameTimer = 0, frameUrl = '', slotSignature = '';
 let wheelTimer = 0, wheelDelta = 0;
 let browserZoom = 100; // 画面缩放：默认 100%（原始像素 1:1），可调或「适合宽度」
 const expanded = () => $('browserMini').classList.contains('expanded');
@@ -914,22 +1317,30 @@ function clearFrame() {
   if (frameUrl) URL.revokeObjectURL(frameUrl);
   frameUrl = '';
 }
+function allActiveWorkers() {
+  const w2 = (state.queue && state.queue.workers) || [];
+  const wr = (state.rebindBatch && state.rebindBatch.workers) || [];
+  return [
+    ...w2.map(w => ({ slot: String(w.slot), label: `槽位 ${w.slot} · ${workerLabels[w.status] || w.status}`, email: w.email, itemId: w.itemId, url: w.url || '' })),
+    ...wr.map(w => ({ slot: String(w.slot), label: `换绑 ${w.slot} · ${w.stage || '运行中'}`, email: w.email, itemId: w.itemId, url: w.url || '' })),
+  ];
+}
 function updateBrowserMeta() {
-  const s = state, w = s.queue.workers.find(x => x.slot === browserSelectedSlot);
-  const owner = w ? `槽位 ${w.slot} · ${w.email}` : s.codexBusy ? s.codexAccount : s.email;
+  const s = state, w = allActiveWorkers().find(x => x.slot === String(browserSelectedSlot));
+  const owner = w ? `${w.slot.startsWith('rb') ? '换绑' : '槽位'} ${w.slot} · ${w.email}` : s.codexBusy ? s.codexAccount : s.email;
   text('browserViewMeta',frameKey ? [(owner || '当前页面'),expanded() ? '点击 / 滚动操作页面 · Esc 收起' : ('缩放 ' + (browserZoom === 'fit' ? '适合宽度' : browserZoom + '%') + ' · 点击页面可直接操作 · 滚轮上下查看')].join(' · ') : '任务启动后显示画面，可放大查看和操作。');
 }
 function updateBrowserView() {
-  const s = state, workers = s.queue.workers, picker = $('browserSlotPick');
-  const sig = JSON.stringify(workers.map(w => [w.slot,w.status,w.email]));
+  const s = state, workers = allActiveWorkers(), picker = $('browserSlotPick');
+  const sig = JSON.stringify(workers.map(w => [w.slot,w.label,w.email]));
   if (sig !== slotSignature) {
     slotSignature = sig;
-    picker.replaceChildren(...workers.map(w => new Option(`槽位 ${w.slot} · ${workerLabels[w.status] || w.status}`,String(w.slot))));
+    picker.replaceChildren(...workers.map(w => new Option(w.label, w.slot)));
   }
-  const w = workers.find(x => x.slot === browserSelectedSlot) || workers[0];
-  browserSelectedSlot = w ? w.slot : 0;
+  const w = workers.find(x => x.slot === String(browserSelectedSlot)) || workers[0];
+  browserSelectedSlot = w ? w.slot : '';
   picker.hidden = !workers.length;
-  if (w) picker.value = String(w.slot);
+  if (w) picker.value = w.slot;
   const visible = online && !document.hidden && !$('workspace').hidden;
   const open = visible && (s.browserOpen || !!w);
   const key = open ? (w ? `${w.slot}:${w.itemId}:${w.email}` : `main:${s.id}:${s.codexAccount || s.email}`) : '';
@@ -997,7 +1408,7 @@ $('browserSendBtn').onclick = async () => {
 };
 $('browserText').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('browserSendBtn').click(); } };
 all('.browserKey').forEach(b => b.onclick = () => browserInput('/api/browser/key',{key:b.dataset.key}));
-$('browserSlotPick').onchange = e => { browserSelectedSlot = Number(e.target.value); updateBrowserView(); };
+$('browserSlotPick').onchange = e => { browserSelectedSlot = String(e.target.value || ''); updateBrowserView(); };
 $('browserExpandBtn').onclick = () => setBrowserExpanded(!expanded());
 // 像正常浏览器窗口：默认 100% 原始比例、可调缩放、后退 / 前进 / 刷新、显示当前地址。
 function applyBrowserZoom() {
@@ -1009,7 +1420,7 @@ function applyBrowserZoom() {
   const z = $('browserZoom'); if (z && z.value !== String(browserZoom)) z.value = String(browserZoom);
 }
 function updateBrowserUrl() {
-  const s = state, w = s.queue.workers.find(x => x.slot === browserSelectedSlot);
+  const s = state, w = allActiveWorkers().find(x => x.slot === String(browserSelectedSlot));
   const url = w ? (w.url || '') : (s.url || '');
   const box = $('browserUrl'), shown = url || 'about:blank';
   if (box.textContent !== shown) box.textContent = shown;
@@ -1049,6 +1460,7 @@ async function loadVault() {
     const keys = new Set(accounts.map(a => emailKey(a.email)));
     for (const key of selected) if (!keys.has(key)) selected.delete(key);
     renderVault();
+    renderRebindVaultPick();
     try { renderQuota(); } catch {}
   } catch (e) {
     if (version !== vaultVersion) return;
@@ -1088,7 +1500,7 @@ function renderVault() {
       <td>${a.secret || a.otpauth ? `<button class="text" data-vault="detail" title="查看密钥和 otpauth 链接">${a.secret ? '有密钥' : '仅链接'} · 查看</button>` : '<span class="tag warn">无密钥</span>'}</td>
       <td>${m.changed ? `<span class="tag ok" title="${m.changedAt ? '修改于 '+stamp(m.changedAt,true) : '已有回传记录'}">已改 2FA</span>` : '<span class="note">无修改记录</span>'}</td>
       <td>${quota}</td><td><time>${date[0]}</time><time>${date[1] || ''}</time></td>
-      <td><button class="text" data-vault="fill">填入表单</button><button class="text quiet" data-vault="export" title="导出 sub2api">导出</button><button class="text danger" data-vault="delete">删除</button></td></tr>`;
+      <td><button class="text" data-vault="fill">填入表单</button><button class="text quiet" data-vault="rebind" title="跳转到换绑邮箱">换绑</button><button class="text quiet" data-vault="export" title="导出 sub2api">导出</button><button class="text danger" data-vault="delete">删除</button></td></tr>`;
   }).join('');
   renderSelection();
 }
@@ -1143,6 +1555,7 @@ $('vaultRows').onclick = e => {
     }
     case 'detail': showDetail(a); break;
     case 'fill': fillForm(a); navigate('single'); break;
+    case 'rebind': fillRebindForm(a); navigate('rebind'); break;
     case 'export': selected = new Set([emailKey(a.email)]); renderVault(); navigate('export'); break;
     case 'delete': askDelete([a]); break;
   }
