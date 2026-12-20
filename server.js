@@ -12,6 +12,7 @@ const url = require('url');
 
 const { runPhase1, runCodexLink, runCodexStandalone, captureWebSession, captureCodexOAuth, runCodexOAuthOnPage, rotateTotpAndLogoutOnPage, beginEmailRebind, resendEmailRebind, verifyEmailRebind } = require('./lib/automation');
 const mailOtp = require('./lib/mail-otp');
+const protocolLib = require('./lib/protocol');
 const totp = require('./lib/totp');
 const { sleep } = require('./lib/util');
 const store = require('./lib/store');
@@ -28,6 +29,7 @@ const STEP_NAMES = ['login', 'security', 'mfa', 'save', 'logoutother', 'codex'];
 function emptyRebindState() {
   return {
     stage: 'idle', // idle | login | checking | sending | polling_mail | awaiting_code | verifying | rotating_2fa | done | error
+    engine: 'chrome', // chrome | protocol
     oldEmail: '',
     newEmail: '',
     alsoChange2fa: false,
@@ -42,8 +44,35 @@ function emptyRebindState() {
   };
 }
 
+function unlinkQuiet(filePath) {
+  try { if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
+}
+
+function protoStatePath(id) {
+  return path.join(store.DATA_DIR, `.proto-rebind-${String(id || 'x').replace(/[^a-zA-Z0-9_-]/g, '')}.json`);
+}
+
+function normEngine(v) {
+  return String(v || '').trim().toLowerCase() === 'protocol' ? 'protocol' : 'chrome';
+}
+
+const ACTIVE_PROCS = new Set();
+function trackProc(proc) {
+  if (!proc) return;
+  ACTIVE_PROCS.add(proc);
+  proc.once('close', () => ACTIVE_PROCS.delete(proc));
+  proc.once('error', () => ACTIVE_PROCS.delete(proc));
+}
+function killAllProcs() {
+  for (const p of [...ACTIVE_PROCS]) {
+    try { p.kill(); } catch {}
+  }
+  ACTIVE_PROCS.clear();
+}
+
 const S = {
   id: null,
+  engine: 'chrome', // chrome | protocol
   phase: 'idle', // idle | phase1 | ready | codex | done | error | cancelled | queue | rebind_running | rebind_code | rebind_done
   steps: Object.fromEntries(STEP_NAMES.map((k) => [k, 'pending'])),
   logs: [],
@@ -59,7 +88,7 @@ const S = {
   ctl: null,
   codexAccount: '',
   // 队列（持久化在 data/queue.json）：
-  // { running, stopRequested, items:[{id,email,password,secret,status,step,error,newSecret,addedAt}] }
+  // { running, stopRequested, engine, items:[{id,email,password,secret,status,step,error,newSecret,addedAt}] }
   queue: null,
   currentItem: null,
   codexBusy: false,
@@ -68,6 +97,7 @@ const S = {
   rebind: emptyRebindState(),
   _rebindMailCreds: null, // 仅内存持有新邮箱 OAuth 凭证，不写入 /api/state
   _rebindSentAtSec: 0,
+  _rebindProtoStateFile: '',
 };
 
 // 队列并发池：槽位上限来自设置 data/settings.json 的 queueSlots（默认 5）。
@@ -78,6 +108,7 @@ const Q = { workers: [] };
 const REBIND_Q = {
   running: false,
   stopRequested: false,
+  engine: 'chrome', // chrome | protocol
   concurrency: 2,
   alsoChange2fa: false,
   items: [],
@@ -93,6 +124,7 @@ function rebindBatchSummary() {
   return {
     running: !!REBIND_Q.running,
     stopRequested: !!REBIND_Q.stopRequested,
+    engine: REBIND_Q.engine || 'chrome',
     concurrency: REBIND_Q.concurrency,
     alsoChange2fa: !!REBIND_Q.alsoChange2fa,
     active: REBIND_Q.workers.length,
@@ -103,13 +135,14 @@ function rebindBatchSummary() {
     failed: cnt.failed,
     workers: REBIND_Q.workers.map((w) => ({
       slot: w.slot, itemId: w.itemId, email: w.email, newEmail: w.newEmail,
+      engine: w.engine || 'chrome',
       status: w.status, stage: w.stage || '',
       url: (() => { try { return w.page ? w.page.url() : ''; } catch { return ''; } })(),
     })),
     items: items.map((it) => ({
       id: it.id, email: it.email, newEmail: it.newEmail,
       status: it.status, stage: it.stage || '', error: it.error || '', warn: it.warn || '',
-      changed2fa: !!it.changed2fa, slot: it.slot || '', addedAt: it.addedAt || '',
+      changed2fa: !!it.changed2fa, engine: it.engine || '', slot: it.slot || '', addedAt: it.addedAt || '',
     })),
   };
 }
@@ -134,9 +167,11 @@ function armSingleDeadline() {
   S._deadlineTimer = setTimeout(async () => {
     if (!['ready', 'rebind_code', 'rebind_done'].includes(S.phase)) return;
     if (S.phase === 'rebind_code') {
-      pushLog('换绑验证码等待超时：自动关闭浏览器（' + (S.rebind.oldEmail || S.email) + ' → ' + S.rebind.newEmail + '）');
+      pushLog('换绑验证码等待超时：自动清理会话（' + (S.rebind.oldEmail || S.email) + ' → ' + S.rebind.newEmail + '）');
       S.rebind.stage = 'error';
-      S.rebind.error = '等待验证码超时，浏览器已自动关闭，请重新开始换绑';
+      S.rebind.error = '等待验证码超时，会话已自动清理，请重新开始换绑';
+      unlinkQuiet(S._rebindProtoStateFile);
+      S._rebindProtoStateFile = '';
     } else if (S.phase === 'rebind_done') {
       pushLog('保留倒计时结束：自动关闭浏览器（换绑已完成：' + (S.rebind.newEmail || S.email) + '）');
     } else {
@@ -225,11 +260,6 @@ function makeWorkerCtl(w) {
   };
 }
 
-function freeWorkerSlot() {
-  const lim = queueLimit();
-  for (let i = 1; i <= lim; i++) if (!Q.workers.some((w) => w.slot === i)) return i;
-  return 0;
-}
 function workerBySlot(slot) {
   return Q.workers.find((w) => w.slot === Number(slot)) || null;
 }
@@ -241,15 +271,18 @@ function workerByEmail(email) {
 function queueSummary() {
   const q = queueObj();
   const items = q.items || [];
-  const cnt = { pending: 0, running: 0, waiting: 0, codex: 0, consumed: 0, failed: 0, expired: 0, returned: 0 };
+  const cnt = { pending: 0, running: 0, waiting: 0, codex: 0, consumed: 0, failed: 0, expired: 0, returned: 0, done: 0 };
   for (const it of items) { if (cnt[it.status] !== undefined) cnt[it.status]++; else cnt.pending++; }
+  const qEngine = q.engine || 'chrome';
   return {
     running: !!q.running, stopRequested: !!q.stopRequested,
-    limit: queueLimit(), active: Q.workers.length,
+    engine: qEngine,
+    limit: qEngine === 'protocol' ? (parseInt(store.loadSettings().protocolSlots, 10) || 5) : queueLimit(),
+    active: Q.workers.length,
     total: items.length,
     pending: cnt.pending, inProgress: cnt.running, waiting: cnt.waiting,
-    codex: cnt.codex, consumed: cnt.consumed, failed: cnt.failed, expired: cnt.expired, returned: cnt.returned,
-    workers: Q.workers.map((w) => ({ slot: w.slot, email: w.email, status: w.status, error: w.error || '', itemId: w.itemId,
+    codex: cnt.codex, consumed: cnt.consumed, failed: cnt.failed, expired: cnt.expired, returned: cnt.returned, done: cnt.done,
+    workers: Q.workers.map((w) => ({ slot: w.slot, email: w.email, engine: w.engine || 'chrome', status: w.status, error: w.error || '', itemId: w.itemId,
       deadline: w.deadline || 0, remainingMs: w.deadline ? Math.max(0, w.deadline - Date.now()) : 0,
       url: (() => { try { return w.page ? w.page.url() : ''; } catch { return ''; } })() })),
     items: items.map((it) => ({
@@ -264,7 +297,7 @@ function queueSummary() {
 function snapshot() {
   const qs = store.quotaState();
   return {
-    id: S.id, phase: S.phase, steps: S.steps, logs: S.logs.slice(-200),
+    id: S.id, engine: S.engine || 'chrome', phase: S.phase, steps: S.steps, logs: S.logs.slice(-200),
     email: S.email, newSecret: S.newSecret, otpauth: S.otpauth,
     codexCallback: S.codexCallback, error: S.error, startedAt: S.startedAt,
     codexBusy: !!S.codexBusy,
@@ -291,7 +324,13 @@ function snapshot() {
 
 function limitsSnapshot() {
   const st = store.loadSettings();
-  return { queueSlots: st.queueSlots, exportSlots: st.exportSlots, keepAliveMinutes: st.keepAliveMinutes };
+  return {
+    queueSlots: st.queueSlots,
+    exportSlots: st.exportSlots,
+    keepAliveMinutes: st.keepAliveMinutes,
+    protocolSlots: st.protocolSlots,
+    protocolTimeoutSec: st.protocolTimeoutSec,
+  };
 }
 
 function json(res, code, obj) {
@@ -375,11 +414,13 @@ async function closeQueueWorker(w) {
 
 async function resetAll() {
   clearSingleDeadline();
+  killAllProcs();
   REBIND_Q.stopRequested = true; REBIND_Q.running = false;
   for (const w of [...REBIND_Q.workers]) await closeRebindBatchWorker(w);
   for (const w of [...Q.workers]) await closeQueueWorker(w);
   await cleanupBrowser();
-  S.id = null; S.phase = 'idle';
+  unlinkQuiet(S._rebindProtoStateFile);
+  S.id = null; S.engine = 'chrome'; S.phase = 'idle';
   for (const k of STEP_NAMES) S.steps[k] = 'pending';
   S.logs = []; S.email = ''; S.newSecret = ''; S.otpauth = ''; S.codexCallback = ''; S.error = ''; S.startedAt = 0;
   S.creds = null;
@@ -388,6 +429,7 @@ async function resetAll() {
   S.rebind = emptyRebindState();
   S._rebindMailCreds = null;
   S._rebindSentAtSec = 0;
+  S._rebindProtoStateFile = '';
 }
 
 function queueRunning() {
@@ -409,6 +451,11 @@ async function handleSettingsSave(req, res) {
     queueSlots: b.queueSlots !== undefined ? b.queueSlots : undefined,
     exportSlots: b.exportSlots !== undefined ? b.exportSlots : undefined,
     keepAliveMinutes: b.keepAliveMinutes !== undefined ? b.keepAliveMinutes : undefined,
+    protocolProxy: b.protocolProxy !== undefined ? String(b.protocolProxy).trim() : undefined,
+    protocolProxyPool: b.protocolProxyPool !== undefined ? String(b.protocolProxyPool) : undefined,
+    protocolSlots: b.protocolSlots !== undefined ? b.protocolSlots : undefined,
+    protocolTimeoutSec: b.protocolTimeoutSec !== undefined ? b.protocolTimeoutSec : undefined,
+    protocolPython: b.protocolPython !== undefined ? String(b.protocolPython).trim() : undefined,
   });
   json(res, 200, { ok: true, settings: cur });
 }
@@ -417,6 +464,7 @@ async function handleSettingsSave(req, res) {
 
 async function handleStart(req, res) {
   const b = await readBody(req);
+  const engine = normEngine(b.engine);
   const email = String(b.email || '').trim();
   const password = String(b.password || '');
   const oldSecret = String(b.oldSecret || '').trim();
@@ -429,6 +477,9 @@ async function handleStart(req, res) {
   if (!email || !password) return json(res, 400, { error: '请填写账号（邮箱）和密码' });
 
   const oldSecretNorm = oldSecret ? totp.normalizeSecret(oldSecret) : '';
+  if (engine === 'protocol' && !oldSecretNorm) {
+    return json(res, 400, { error: '纯协议模式必须填写当前 2FA 密钥（不支持从 2FA 网站读取）。' });
+  }
   if (!oldSecretNorm && !twofaSiteUrl) {
     return json(res, 400, { error: '请填写当前的 2FA 密钥，或填写 2FA 网站地址。' });
   }
@@ -439,7 +490,7 @@ async function handleStart(req, res) {
   if (S.phase === 'phase1' || S.phase === 'codex' || S.phase === 'rebind_running' || S.phase === 'rebind_code' || rebindBatchBusy()) return json(res, 409, { error: '当前有任务在进行，请稍候或先取消。' });
   if (queueRunning()) return json(res, 409, { error: '队列正在执行，请等它结束或先停止。' });
   if (S.sub2ExportBusy) return json(res, 409, { error: '正在导出 sub2api JSON，请稍候。' });
-  if (Q.workers.length) return json(res, 409, { error: '队列还有 ' + Q.workers.length + ' 个活跃浏览器槽位（等待回传或出错保留）；请使用队列或先点「取消并关闭浏览器（手动）」。' });
+  if (Q.workers.length) return json(res, 409, { error: '队列还有 ' + Q.workers.length + ' 个活跃槽位；请先释放后再启动单账号。' });
 
   await resetAll();
 
@@ -447,6 +498,7 @@ async function handleStart(req, res) {
   try { store.addOrUpdate({ email, password, secret: oldSecretNorm || undefined }); } catch {}
 
   S.id = 't' + Date.now().toString(36);
+  S.engine = engine;
   S.phase = 'phase1';
   S.email = email;
   S.newSecret = '';
@@ -454,10 +506,57 @@ async function handleStart(req, res) {
   S.startedAt = Date.now();
   S.logs = [];
   S.ctl = makeCtl();
-
-  pushLog('开始：' + email + '（登录成功后通过 mfa/enroll 生成并激活新 TOTP；旧验证器会在新验证器激活后自动被替换）');
-
   S.creds = { email, password, secret: oldSecretNorm, twofaSiteUrl, siteEmail, sitePassword };
+
+  if (engine === 'protocol') {
+    const proxy = protocolLib.resolveProxy(st, 0);
+    pushLog('开始（纯协议模式）：' + email + '（代理：' + protocolLib.redactProxy(proxy) + '）');
+    (async () => {
+      try {
+        S.steps.login = 'active';
+        const r = await protocolLib.protocolRotate2fa({
+          email,
+          password,
+          totpSecret: oldSecretNorm,
+          proxy,
+          timeoutSec: st.protocolTimeoutSec,
+          logoutAll: true,
+          pythonPath: st.protocolPython,
+          onLog: (m) => pushLog('[纯协议] ' + m),
+          onPendingSecret: (sec) => {
+            store.savePendingEnroll({ email, secret: sec, mode: 'protocol', createdAt: new Date().toISOString() });
+            pushLog('[纯协议] 已暂存候选新 2FA 密钥（data/pending-enroll.json）');
+          },
+          onSpawn: trackProc,
+        });
+        if (!r.ok || !r.new_secret) {
+          throw new Error(r.message || '纯协议改 2FA 失败');
+        }
+        const newSecret = totp.normalizeSecret(r.new_secret);
+        S.steps.login = 'done';
+        S.steps.security = 'done';
+        S.steps.mfa = 'done';
+        store.addOrUpdate({ email, password, secret: newSecret, planType: r.plan_type || undefined });
+        store.clearPendingEnroll();
+        try { store.markTwofaChanged(email); } catch {}
+        S.steps.save = 'done';
+        S.steps.logoutother = 'done';
+        S.newSecret = newSecret;
+        S.otpauth = store.buildOtpauth(email, newSecret);
+        S.phase = 'done';
+        pushLog('纯协议修改 2FA 完成 ✅ 新密钥已保存到 data/accounts.json');
+      } catch (e) {
+        if (S.phase !== 'cancelled') {
+          S.error = String((e && e.message) || e);
+          S.phase = 'error';
+          pushLog('纯协议改 2FA 出错：' + S.error);
+        }
+      }
+    })();
+    return json(res, 200, { ok: true, id: S.id, engine });
+  }
+
+  pushLog('开始（无痕 Chrome）：' + email + '（登录成功后通过 mfa/enroll 生成并激活新 TOTP；旧验证器会在新验证器激活后自动被替换）');
 
   (async () => {
     try {
@@ -479,7 +578,7 @@ async function handleStart(req, res) {
     }
   })();
 
-  json(res, 200, { ok: true, id: S.id });
+  json(res, 200, { ok: true, id: S.id, engine });
 }
 
 // ---------------- 队列 ----------------
@@ -517,7 +616,11 @@ async function handleQueueAdd(req, res) {
   json(res, 200, { ok: true, added, dup, total: q.items.length, errors: parsed.errors });
 }
 
+let PROTO_PROXY_SEQ = 0;
+
 function startQueueWorker(item) {
+  const q = queueObj();
+  const engine = q.engine || 'chrome';
   const slot = freeWorkerSlot();
   if (!slot) return false;
   const st = store.loadSettings();
@@ -529,12 +632,56 @@ function startQueueWorker(item) {
     twofaSiteUrl: st.twofaSiteUrl, siteEmail: st.siteEmail, sitePassword: st.sitePassword,
   };
   const w = {
-    slot, itemId: item.id, item, email: item.email, status: 'running', error: '',
+    slot, itemId: item.id, item, email: item.email, engine, status: 'running', error: '',
     startedAt: Date.now(), updatedAt: Date.now(), creds,
     browser: null, context: null, page: null, ctl: null,
   };
   w.ctl = makeWorkerCtl(w);
   Q.workers.push(w);
+
+  if (engine === 'protocol') {
+    const proxy = protocolLib.resolveProxy(st, PROTO_PROXY_SEQ++);
+    pushLog('[纯协议槽位' + slot + '] 开始：' + item.email + '（代理：' + protocolLib.redactProxy(proxy) + '）');
+    (async () => {
+      try {
+        try { store.addOrUpdate({ email: item.email, password: item.password, secret: item.secret || undefined }); } catch {}
+        const r = await protocolLib.protocolRotate2fa({
+          email: item.email,
+          password: item.password,
+          totpSecret: item.secret,
+          proxy,
+          timeoutSec: st.protocolTimeoutSec,
+          logoutAll: true,
+          pythonPath: st.protocolPython,
+          onLog: (m) => pushLog('[纯协议槽位' + slot + '] ' + m),
+          onPendingSecret: (sec) => {
+            store.savePendingEnroll({ email: item.email, secret: sec, mode: 'protocol', createdAt: new Date().toISOString() });
+          },
+          onSpawn: trackProc,
+        });
+        if (!Q.workers.includes(w)) return;
+        if (!r.ok || !r.new_secret) throw new Error(r.message || '纯协议改 2FA 失败');
+        const newSecret = totp.normalizeSecret(r.new_secret);
+        store.addOrUpdate({ email: item.email, password: item.password, secret: newSecret, planType: r.plan_type || undefined });
+        store.clearPendingEnroll();
+        try { store.markTwofaChanged(item.email); } catch {}
+        item.status = 'done'; item.step = 'done'; item.newSecret = newSecret; item.error = ''; item.slot = 0; item.via = 'protocol';
+        persistQueue();
+        pushLog('[纯协议槽位' + slot + '] ✅ ' + item.email + ' 已完成改 2FA');
+      } catch (e) {
+        if (!Q.workers.includes(w)) return;
+        item.status = 'failed'; item.step = 'failed'; item.error = String((e && e.message) || e); item.slot = 0; item.via = 'protocol';
+        persistQueue();
+        pushLog('[纯协议槽位' + slot + '] ❌ ' + item.email + ' 失败：' + item.error);
+      } finally {
+        Q.workers = Q.workers.filter((x) => x !== w);
+        fillQueueSlots();
+        maybeFinishQueue();
+      }
+    })();
+    return true;
+  }
+
   pushLog('[槽位' + slot + '] 抽取新账号开始：' + item.email + '（当前槽位 ' + Q.workers.length + '/' + queueLimit() + '）');
 
   (async () => {
@@ -544,14 +691,14 @@ function startQueueWorker(item) {
       w.updatedAt = Date.now(); w.status = 'ready'; w.error = '';
       w.deadline = Date.now() + keepAliveMs();
       armWorkerDeadline(w);
-      item.status = 'waiting'; item.step = 'waiting'; item.newSecret = r.newSecret; item.slot = slot; item.error = '';
+      item.status = 'waiting'; item.step = 'waiting'; item.newSecret = r.newSecret; item.slot = slot; item.error = ''; item.via = 'chrome';
       item.deadline = w.deadline;
       persistQueue();
       pushLog('[槽位' + slot + '] ✅ ' + item.email + ' 已完成改 2FA；浏览器保留 ' + store.loadSettings().keepAliveMinutes + ' 分钟，倒计时结束自动关闭');
     } catch (e) {
       retainWorkerBrowser(w, e);
       w.status = 'error'; w.error = String((e && e.message) || e); w.updatedAt = Date.now();
-      item.status = 'failed'; item.step = 'failed'; item.error = w.error; persistQueue();
+      item.status = 'failed'; item.step = 'failed'; item.error = w.error; item.via = 'chrome'; persistQueue();
       // 出错也保留浏览器一会儿方便手动接手，但要设倒计时：到点自动关闭并释放槽位（避免槽位被永久占住）
       w.deadline = Date.now() + keepAliveMs();
       armWorkerDeadline(w);
@@ -563,11 +710,25 @@ function startQueueWorker(item) {
   return true;
 }
 
+function currentQueueMaxSlots() {
+  const q = queueObj();
+  if ((q.engine || 'chrome') === 'protocol') {
+    return parseInt(store.loadSettings().protocolSlots, 10) || 5;
+  }
+  return queueLimit();
+}
+
+function freeWorkerSlot() {
+  const lim = currentQueueMaxSlots();
+  for (let i = 1; i <= lim; i++) if (!Q.workers.some((w) => w.slot === i)) return i;
+  return 0;
+}
+
 function fillQueueSlots() {
   const q = queueObj();
   if (!q.running) return;
   if (!q.stopRequested) {
-    const lim = queueLimit();
+    const lim = currentQueueMaxSlots();
     let guard = 0;
     while (Q.workers.length < lim && guard++ < lim) {
       const it = q.items.find((x) => x.status === 'pending');
@@ -597,6 +758,8 @@ function maybeFinishQueue() {
 }
 
 async function handleQueueStart(req, res) {
+  const b = await readBody(req);
+  const engine = normEngine(b.engine);
   const q = queueObj();
   if (q.running) return json(res, 409, { error: '队列已经在执行。' });
   if (S.phase === 'phase1' || S.phase === 'codex' || S.phase === 'rebind_running' || S.phase === 'rebind_code' || rebindBatchBusy()) return json(res, 409, { error: '当前有单账号或批量换绑任务在进行。' });
@@ -606,6 +769,9 @@ async function handleQueueStart(req, res) {
 
   const st = store.loadSettings();
   const needSite = pending.filter((x) => !x.secret);
+  if (engine === 'protocol' && needSite.length) {
+    return json(res, 400, { error: '纯协议模式要求所有待执行账号都带 2FA 密钥（有 ' + needSite.length + ' 个缺失）。' });
+  }
   if (needSite.length && !st.twofaSiteUrl) {
     return json(res, 400, { error: '有 ' + needSite.length + ' 个账号没填 2FA 密钥，且没有配置「2FA 网站」。请在「2FA 网站（长期保留）」里填地址。' });
   }
@@ -613,10 +779,12 @@ async function handleQueueStart(req, res) {
   await cleanupBrowser(); // 关闭单账号流程遗留的浏览器（不动队列槽位；额度仍在仓库里）
   S.phase = 'queue'; S.error = ''; S.codexAccount = ''; S.codexCallback = ''; S.startedAt = Date.now();
   for (const k of STEP_NAMES) S.steps[k] = 'pending';
+  q.engine = engine;
   q.running = true; q.stopRequested = false; persistQueue();
-  pushLog('队列开始执行：最多同时 ' + queueLimit() + ' 个槽位（设置里可改），待抽取 ' + pending.length + ' 个账号；每个账号改完 2FA 后浏览器保留 ' + store.loadSettings().keepAliveMinutes + ' 分钟倒计时，到点自动关闭并补位。');
+  const maxW = currentQueueMaxSlots();
+  pushLog(`队列开始执行（${engine === 'protocol' ? '纯协议' : '无痕 Chrome'}）：最多同时 ${maxW} 个槽位，待抽取 ${pending.length} 个账号。`);
   fillQueueSlots();
-  json(res, 200, { ok: true, maxWorkers: queueLimit() });
+  json(res, 200, { ok: true, engine, maxWorkers: maxW });
 }
 
 async function handleQueueStop(req, res) {
@@ -634,7 +802,7 @@ async function handleQueueClear(req, res) {
   if (q.running) return json(res, 409, { error: '队列正在执行，请先停止。' });
   if (Q.workers.length) return json(res, 409, { error: '还有活跃的浏览器槽位（' + Q.workers.length + ' 个），请先等回传消耗或点「取消并关闭浏览器」。' });
   const mode = String((await readBody(req)).mode || 'all');
-  if (mode === 'done') q.items = q.items.filter((x) => !['consumed', 'failed', 'expired', 'returned'].includes(x.status));
+  if (mode === 'done') q.items = q.items.filter((x) => !['consumed', 'failed', 'expired', 'returned', 'done'].includes(x.status));
   else q.items = [];
   persistQueue();
   json(res, 200, { ok: true, total: q.items.length });
@@ -1175,6 +1343,7 @@ async function handleCancel(req, res) {
   const q = queueObj();
   const wasExporting = !!S.sub2ExportBusy;
   if (wasExporting) EXPORT.cancel = true;
+  killAllProcs();
   if (q.running) { q.stopRequested = true; q.running = false; persistQueue(); }
   for (const w of [...Q.workers]) {
     const it = w.item;
@@ -1184,7 +1353,11 @@ async function handleCancel(req, res) {
       it.slot = 0;
       it.deadline = 0;
     }
-    await closeQueueWorker(w);
+    if (w.engine === 'protocol') {
+      Q.workers = Q.workers.filter((x) => x !== w);
+    } else {
+      await closeQueueWorker(w);
+    }
   }
   persistQueue();
   const wasRebindBatch = rebindBatchBusy();
@@ -1193,6 +1366,7 @@ async function handleCancel(req, res) {
     REBIND_Q.running = false;
     for (const rw of [...REBIND_Q.workers]) {
       if (rw.item && rw.item.status === 'running') { rw.item.status = 'pending'; rw.item.stage = ''; rw.item.slot = ''; }
+      if (rw.protoStateFile) unlinkQuiet(rw.protoStateFile);
       await closeRebindBatchWorker(rw);
     }
   }
@@ -1204,8 +1378,10 @@ async function handleCancel(req, res) {
     S.rebind.error = '';
     S._rebindMailCreds = null;
     S._rebindSentAtSec = 0;
+    unlinkQuiet(S._rebindProtoStateFile);
+    S._rebindProtoStateFile = '';
   }
-  pushLog('已取消，正在关闭浏览器。' + (wasExporting ? '正在进行的 sub2api 导出会被中断（已导出的文件保留）。' : wasRebindBatch ? '已停止批量换绑邮箱队列。' : wasRebind ? '已取消当前邮箱换绑会话。' : '已改好的 2FA 不受影响，可稍后在「sub2api 导出」重新登录导出。'));
+  pushLog('已取消，正在清理会话与浏览器。' + (wasExporting ? '正在进行的 sub2api 导出会被中断（已导出的文件保留）。' : wasRebindBatch ? '已停止批量换绑邮箱队列。' : wasRebind ? '已取消当前邮箱换绑会话。' : '已改好的 2FA 不受影响，可稍后在「sub2api 导出」重新登录导出。'));
   await cleanupBrowser();
   json(res, 200, { ok: true });
 }
@@ -1233,8 +1409,8 @@ function isValidEmail(v) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || '').trim());
 }
 
-/** 校验通过后的统一收尾：迁移仓库、可选顺带改 2FA、写历史。 */
-async function completeRebindAfterVerify(oldEmail, newEmail) {
+/** 校验通过后的统一收尾（无痕 Chrome 或纯协议）：迁移仓库、可选顺带改 2FA、写历史。 */
+async function completeRebindAfterVerify(oldEmail, newEmail, protoResult = null) {
   try {
     store.renameEmail(oldEmail, newEmail, { password: S.creds.password, secret: S.creds.secret || undefined });
     pushLog('已更新本地仓库：' + oldEmail + ' → ' + newEmail);
@@ -1246,7 +1422,29 @@ async function completeRebindAfterVerify(oldEmail, newEmail) {
 
   let changed2fa = false;
   let newSecret = '';
-  if (S.rebind.alsoChange2fa) {
+  if (protoResult) {
+    if (protoResult.changed2fa && protoResult.new_secret) {
+      newSecret = totp.normalizeSecret(protoResult.new_secret);
+      changed2fa = true;
+      store.addOrUpdate({ email: newEmail, password: S.creds.password, secret: newSecret });
+      store.clearPendingEnroll();
+      try { store.markTwofaChanged(newEmail); } catch {}
+      S.newSecret = newSecret;
+      S.otpauth = store.buildOtpauth(newEmail, newSecret);
+      S.rebind.newSecret = newSecret;
+      S.rebind.error = '';
+      S.rebind.message = '纯协议换绑邮箱并更换 2FA 全部完成：' + oldEmail + ' → ' + newEmail;
+    } else {
+      S.rebind.error = protoResult.warn || '';
+      S.rebind.message = '纯协议换绑成功：' + oldEmail + ' → ' + newEmail;
+    }
+    S.rebind.stage = 'done';
+    S.rebind.completedAt = Date.now();
+    S.phase = 'rebind_done';
+    unlinkQuiet(S._rebindProtoStateFile);
+    S._rebindProtoStateFile = '';
+    pushLog(S.rebind.message + (S.rebind.error ? '（' + S.rebind.error + '）' : ' ✅'));
+  } else if (S.rebind.alsoChange2fa) {
     S.rebind.stage = 'rotating_2fa';
     S.rebind.message = '邮箱已换绑成功，正在紧接着更换 2FA 并退出其他会话…';
     try {
@@ -1289,7 +1487,39 @@ async function completeRebindAfterVerify(oldEmail, newEmail) {
   return { ok: true, oldEmail, newEmail, changed2fa, newSecret, error: S.rebind.error || '' };
 }
 
-/** 在已登录页面上自动轮询新邮箱验证码并尝试提交校验；失败时回退到等待手动输入态（不关浏览器）。 */
+function singleRebindSessionAlive() {
+  if (S.rebind.engine === 'protocol') {
+    return !!(S._rebindProtoStateFile && fs.existsSync(S._rebindProtoStateFile));
+  }
+  return !!(S.page && browserAlive(S.browser));
+}
+
+async function runSingleRebindVerifyCore(code) {
+  const st = store.loadSettings();
+  if (S.rebind.engine === 'protocol') {
+    const proxy = protocolLib.resolveProxy(st, 0);
+    const r = await protocolLib.protocolRebindVerify({
+      stateFile: S._rebindProtoStateFile,
+      code,
+      proxy,
+      timeoutSec: st.protocolTimeoutSec,
+      alsoChange2fa: !!S.rebind.alsoChange2fa,
+      logoutAll: true,
+      pythonPath: st.protocolPython,
+      onLog: (m) => pushLog('[纯协议] ' + m),
+      onPendingSecret: (sec) => {
+        store.savePendingEnroll({ email: S.rebind.newEmail, secret: sec, mode: 'protocol', createdAt: new Date().toISOString() });
+      },
+      onSpawn: trackProc,
+    });
+    if (!r.ok) throw new Error(r.message || '纯协议验证码校验失败');
+    return r;
+  }
+  await verifyEmailRebind(S.page, S.rebind.newEmail, code, S.ctl);
+  return null;
+}
+
+/** 自动轮询新邮箱验证码并尝试提交校验；失败时回退到等待手动输入态（保留会话）。 */
 async function autoPollAndVerifyRebind({ maxWaitSec = 180, pollSec = 5 } = {}) {
   const creds = S._rebindMailCreds;
   const oldEmail = S.rebind.oldEmail;
@@ -1322,11 +1552,11 @@ async function autoPollAndVerifyRebind({ maxWaitSec = 180, pollSec = 5 } = {}) {
       S.rebind.mailPollAttempt = n;
       S.rebind.message = `正在自动拉取 ${newEmail} 验证码（第 ${n} 次）…`;
     },
-    shouldStop: () => S.phase === 'cancelled' || !browserAlive(S.browser),
+    shouldStop: () => S.phase === 'cancelled' || !singleRebindSessionAlive(),
   });
   if (result.refreshToken) creds.refreshToken = result.refreshToken;
 
-  if (S.phase === 'cancelled' || !browserAlive(S.browser)) {
+  if (S.phase === 'cancelled' || !singleRebindSessionAlive()) {
     return { ok: false, error: '已取消换绑会话' };
   }
   if (!result.code) {
@@ -1341,8 +1571,9 @@ async function autoPollAndVerifyRebind({ maxWaitSec = 180, pollSec = 5 } = {}) {
 
   S.rebind.stage = 'verifying';
   S.rebind.message = '已自动获取验证码，正在提交校验…';
+  let protoResult = null;
   try {
-    await verifyEmailRebind(S.page, newEmail, result.code, S.ctl);
+    protoResult = await runSingleRebindVerifyCore(result.code);
   } catch (e) {
     S.phase = 'rebind_code';
     S.rebind.stage = 'awaiting_code';
@@ -1353,11 +1584,12 @@ async function autoPollAndVerifyRebind({ maxWaitSec = 180, pollSec = 5 } = {}) {
     return { ok: false, error: S.rebind.error };
   }
 
-  return await completeRebindAfterVerify(oldEmail, newEmail);
+  return await completeRebindAfterVerify(oldEmail, newEmail, protoResult);
 }
 
 async function handleRebindBegin(req, res) {
   const b = await readBody(req);
+  const engine = normEngine(b.engine);
   const email = String(b.email || '').trim();
   const password = String(b.password || '');
   const oldSecret = String(b.oldSecret || '').trim();
@@ -1403,6 +1635,9 @@ async function handleRebindBegin(req, res) {
   }
 
   const oldSecretNorm = oldSecret ? totp.normalizeSecret(oldSecret) : '';
+  if (engine === 'protocol' && !oldSecretNorm) {
+    return json(res, 400, { error: '纯协议换绑必须填写当前 2FA 密钥（不支持从 2FA 网站读取）。' });
+  }
   if (!oldSecretNorm && !twofaSiteUrl) {
     return json(res, 400, { error: '请填写当前的 2FA 密钥，或先在设置中配置 2FA 网站地址' });
   }
@@ -1415,12 +1650,13 @@ async function handleRebindBegin(req, res) {
   }
   if (queueRunning()) return json(res, 409, { error: '队列正在执行，请等它结束或先停止。' });
   if (S.sub2ExportBusy) return json(res, 409, { error: '正在导出 sub2api JSON，请稍候。' });
-  if (Q.workers.length) return json(res, 409, { error: '队列还有 ' + Q.workers.length + ' 个活跃浏览器槽位，请先释放后再换绑邮箱。' });
+  if (Q.workers.length) return json(res, 409, { error: '队列还有 ' + Q.workers.length + ' 个活跃槽位，请先释放后再换绑邮箱。' });
 
   await resetAll();
   try { store.addOrUpdate({ email, password, secret: oldSecretNorm || undefined }); } catch {}
 
   S.id = 'r' + Date.now().toString(36);
+  S.engine = engine;
   S.phase = 'rebind_running';
   S.email = email;
   S.newSecret = '';
@@ -1431,15 +1667,17 @@ async function handleRebindBegin(req, res) {
   S.creds = { email, password, secret: oldSecretNorm, twofaSiteUrl, siteEmail, sitePassword };
   S._rebindMailCreds = mailCreds;
   S._rebindSentAtSec = 0;
+  S._rebindProtoStateFile = engine === 'protocol' ? protoStatePath(S.id) : '';
   S.rebind = {
     stage: 'login',
+    engine,
     oldEmail: email,
     newEmail,
     alsoChange2fa,
     autoMail: !!mailCreds,
     mailPollAttempt: 0,
     mailServer,
-    message: '正在用无痕 Chrome 登录旧账号…',
+    message: engine === 'protocol' ? '正在通过纯协议登录并发送验证码…' : '正在用无痕 Chrome 登录旧账号…',
     error: '',
     newSecret: '',
     startedAt: Date.now(),
@@ -1463,22 +1701,40 @@ async function handleRebindBegin(req, res) {
             : '正在向新邮箱发送验证码…';
         }
       }
-      if (name === 'sending' && v === 'active') {
-        S._rebindSentAtSec = Date.now() / 1000;
-      }
+      if (name === 'sending' && v === 'active') S._rebindSentAtSec = Date.now() / 1000;
       pushLog('STEP ' + name + ' -> ' + v);
     },
   };
 
-  pushLog('开始换绑邮箱：' + email + ' → ' + newEmail +
+  pushLog(`开始换绑邮箱（${engine === 'protocol' ? '纯协议' : '无痕 Chrome'}）：${email} → ${newEmail}` +
     (mailCreds ? '（自动接码模式）' : '（手动填码模式）') +
     (alsoChange2fa ? '（完成后紧接着更换 2FA 并退出其他会话）' : ''));
 
   (async () => {
     try {
-      const r = await beginEmailRebind(S.creds, newEmail, S.ctl);
-      S.browser = r.browser; S.context = r.context; S.page = r.page;
-      if (!S._rebindSentAtSec) S._rebindSentAtSec = Date.now() / 1000;
+      if (engine === 'protocol') {
+        const proxy = protocolLib.resolveProxy(st, 0);
+        pushLog('[纯协议] 出站代理：' + protocolLib.redactProxy(proxy));
+        S._rebindSentAtSec = Date.now() / 1000;
+        const r = await protocolLib.protocolRebindBegin({
+          oldEmail: email,
+          password,
+          totpSecret: oldSecretNorm,
+          newEmail,
+          proxy,
+          timeoutSec: st.protocolTimeoutSec,
+          stateFile: S._rebindProtoStateFile,
+          pythonPath: st.protocolPython,
+          onLog: (m) => pushLog('[纯协议] ' + m),
+          onSpawn: trackProc,
+        });
+        if (!r.ok) throw new Error(r.message || '纯协议换绑启动失败');
+        if (S.phase === 'cancelled') { unlinkQuiet(S._rebindProtoStateFile); S._rebindProtoStateFile = ''; return; }
+      } else {
+        const r = await beginEmailRebind(S.creds, newEmail, S.ctl);
+        S.browser = r.browser; S.context = r.context; S.page = r.page;
+        if (!S._rebindSentAtSec) S._rebindSentAtSec = Date.now() / 1000;
+      }
 
       if (S._rebindMailCreds) {
         pushLog('已识别新邮箱自动接码凭证，开始自动轮询验证码…');
@@ -1489,31 +1745,46 @@ async function handleRebindBegin(req, res) {
         S.rebind.message = '验证码已发送到 ' + newEmail + '，请查收并填写验证码';
         S.rebind.error = '';
         armSingleDeadline();
-        pushLog('等待输入新邮箱验证码（浏览器保留 ' + store.loadSettings().keepAliveMinutes + ' 分钟倒计时）。');
+        pushLog('等待输入新邮箱验证码（保留 ' + store.loadSettings().keepAliveMinutes + ' 分钟倒计时）。');
       }
     } catch (e) {
-      retainBrowser(e);
-      S.error = e.message;
-      S.phase = 'error';
-      S.rebind.stage = 'error';
-      S.rebind.error = e.message;
-      pushLog('换绑邮箱出错：' + e.message);
-      if (browserIsOpen()) {
-        pushLog('浏览器保持打开（停在出错页面）—— 如弹出 Cloudflare 验证可直接在右侧画面点击；结束后点「取消并关闭浏览器」。');
+      if (engine !== 'protocol') retainBrowser(e);
+      if (S.phase !== 'cancelled') {
+        S.error = e.message;
+        S.phase = 'error';
+        S.rebind.stage = 'error';
+        S.rebind.error = e.message;
+        pushLog('换绑邮箱出错：' + e.message);
+        if (engine !== 'protocol' && browserIsOpen()) {
+          pushLog('浏览器保持打开（停在出错页面）—— 如弹出 Cloudflare 验证可直接在右侧画面点击；结束后点「取消并关闭浏览器」。');
+        }
       }
     }
   })();
 
-  json(res, 200, { ok: true, id: S.id, oldEmail: email, newEmail, autoMail: !!mailCreds });
+  json(res, 200, { ok: true, id: S.id, engine, oldEmail: email, newEmail, autoMail: !!mailCreds });
 }
 
 async function handleRebindResend(req, res) {
-  if (S.phase !== 'rebind_code' || !S.page) {
+  if (S.phase !== 'rebind_code' || !singleRebindSessionAlive()) {
     return json(res, 409, { error: '当前没有处于等待验证码状态的换绑会话，请先登录并发送验证码。' });
   }
   try {
     S._rebindSentAtSec = Date.now() / 1000;
-    await resendEmailRebind(S.page, S.rebind.newEmail, S.ctl);
+    if (S.rebind.engine === 'protocol') {
+      const st = store.loadSettings();
+      const r = await protocolLib.protocolRebindResend({
+        stateFile: S._rebindProtoStateFile,
+        proxy: protocolLib.resolveProxy(st, 0),
+        timeoutSec: st.protocolTimeoutSec,
+        pythonPath: st.protocolPython,
+        onLog: (m) => pushLog('[纯协议] ' + m),
+        onSpawn: trackProc,
+      });
+      if (!r.ok) throw new Error(r.message || '重发验证码失败');
+    } else {
+      await resendEmailRebind(S.page, S.rebind.newEmail, S.ctl);
+    }
     S.rebind.error = '';
     S.rebind.message = '已重新发送验证码到 ' + S.rebind.newEmail + '，请查收最新邮件。';
     armSingleDeadline();
@@ -1527,7 +1798,7 @@ async function handleRebindResend(req, res) {
 
 async function handleRebindPollMail(req, res) {
   const b = await readBody(req);
-  if (S.phase !== 'rebind_code' || !S.page) {
+  if (S.phase !== 'rebind_code' || !singleRebindSessionAlive()) {
     return json(res, 409, { error: '当前没有处于等待验证码状态的换绑会话。' });
   }
   const clientId = String(b.newMailClientId || '').trim();
@@ -1550,7 +1821,7 @@ async function handleRebindPollMail(req, res) {
 
 async function handleRebindVerify(req, res) {
   const b = await readBody(req);
-  if (S.phase !== 'rebind_code' || !S.page) {
+  if (S.phase !== 'rebind_code' || !singleRebindSessionAlive()) {
     return json(res, 409, { error: '当前没有处于等待验证码状态的换绑会话。' });
   }
   const cleanCode = String(b.code || '').replace(/\s+/g, '');
@@ -1565,8 +1836,9 @@ async function handleRebindVerify(req, res) {
   S.rebind.error = '';
   S.rebind.message = '正在校验验证码并完成换绑…';
 
+  let protoResult = null;
   try {
-    await verifyEmailRebind(S.page, newEmail, cleanCode, S.ctl);
+    protoResult = await runSingleRebindVerifyCore(cleanCode);
   } catch (e) {
     // 校验失败（如输错/过期）保留 rebind_code 状态，方便用户重填或重发，无需重登
     S.phase = 'rebind_code';
@@ -1577,7 +1849,7 @@ async function handleRebindVerify(req, res) {
     return json(res, 400, { error: e.message });
   }
 
-  const out = await completeRebindAfterVerify(oldEmail, newEmail);
+  const out = await completeRebindAfterVerify(oldEmail, newEmail, protoResult);
   json(res, 200, out);
 }
 
@@ -1585,8 +1857,11 @@ async function handleRebindVerify(req, res) {
 
 const REBIND_BATCH_ID = () => 'rb' + Math.random().toString(36).slice(2, 10);
 
+let RB_PROTO_PROXY_SEQ = 0;
+
 function freeRebindBatchSlot() {
-  const lim = Math.min(5, Math.max(1, parseInt(REBIND_Q.concurrency, 10) || 2));
+  const maxAllowed = REBIND_Q.engine === 'protocol' ? 20 : 5;
+  const lim = Math.min(maxAllowed, Math.max(1, parseInt(REBIND_Q.concurrency, 10) || 2));
   for (let i = 1; i <= lim; i++) {
     const slot = 'rb' + i;
     if (!REBIND_Q.workers.some((w) => w.slot === slot)) return slot;
@@ -1597,6 +1872,7 @@ function freeRebindBatchSlot() {
 async function closeRebindBatchWorker(w) {
   try { if (w.browser) await w.browser.close(); } catch {}
   try { if (w.ctl && w.ctl.browser && w.ctl.browser !== w.browser) await w.ctl.browser.close(); } catch {}
+  if (w.protoStateFile) unlinkQuiet(w.protoStateFile);
   REBIND_Q.workers = REBIND_Q.workers.filter((x) => x !== w);
   frameCache.delete('slot:' + w.slot);
   if (w.item && w.item.slot === w.slot) w.item.slot = '';
@@ -1629,10 +1905,12 @@ function fillRebindBatchSlots() {
 
 function startRebindBatchWorker(item, slot) {
   const st = store.loadSettings();
+  const engine = REBIND_Q.engine || 'chrome';
   item.status = 'running';
-  item.stage = '启动浏览器';
+  item.stage = engine === 'protocol' ? '纯协议启动' : '启动浏览器';
   item.error = '';
   item.warn = '';
+  item.engine = engine;
   item.slot = slot;
 
   const creds = {
@@ -1648,14 +1926,16 @@ function startRebindBatchWorker(item, slot) {
     slot,
     itemId: item.id,
     item,
+    engine,
     email: item.email,
     newEmail: item.newEmail,
     status: 'running',
-    stage: '启动浏览器',
+    stage: item.stage,
     browser: null,
     context: null,
     page: null,
     ctl: null,
+    protoStateFile: engine === 'protocol' ? protoStatePath(item.id + '_' + Date.now().toString(36)) : '',
   };
   let sentAtSec = 0;
   w.ctl = {
@@ -1679,11 +1959,98 @@ function startRebindBatchWorker(item, slot) {
     },
   };
   REBIND_Q.workers.push(w);
-  pushLog(`[换绑${slot}] 开始：${item.email} → ${item.newEmail}`);
+  pushLog(`[换绑${slot}][${engine === 'protocol' ? '纯协议' : 'Chrome'}] 开始：${item.email} → ${item.newEmail}`);
 
   (async () => {
     try {
       try { store.addOrUpdate({ email: item.email, password: item.password, secret: item.secret || undefined }); } catch {}
+
+      if (engine === 'protocol') {
+        const proxy = protocolLib.resolveProxy(st, RB_PROTO_PROXY_SEQ++);
+        pushLog(`[换绑${slot}] 出站代理：${protocolLib.redactProxy(proxy)}`);
+        sentAtSec = Date.now() / 1000;
+        w.stage = '协议登录发码';
+        item.stage = '协议登录发码';
+        const beginRes = await protocolLib.protocolRebindBegin({
+          oldEmail: item.email,
+          password: item.password,
+          totpSecret: item.secret,
+          newEmail: item.newEmail,
+          proxy,
+          timeoutSec: st.protocolTimeoutSec,
+          stateFile: w.protoStateFile,
+          pythonPath: st.protocolPython,
+          onLog: (m) => pushLog(`[换绑${slot}] ${m}`),
+          onSpawn: trackProc,
+        });
+        if (!REBIND_Q.workers.includes(w)) return;
+        if (!beginRes.ok) throw new Error(beginRes.message || '纯协议登录发码失败');
+
+        w.stage = '自动收码中';
+        item.stage = '自动收码中';
+        const mailRes = await mailOtp.waitForMailCode({
+          email: item.newEmail,
+          clientId: item.clientId,
+          refreshToken: item.refreshToken,
+          mailServer: mailOtp.DEFAULT_MAIL_SERVER,
+          maxWaitSec: 180,
+          pollSec: 5,
+          sinceTs: sentAtSec - 30,
+          log: (m) => pushLog(`[换绑${slot}] ${m}`),
+          onAttempt: (n) => {
+            w.stage = `自动收码第 ${n} 次`;
+            item.stage = `自动收码第 ${n} 次`;
+          },
+          shouldStop: () => !REBIND_Q.workers.includes(w),
+        });
+        if (mailRes.refreshToken) item.refreshToken = mailRes.refreshToken;
+        if (!mailRes.code) throw new Error(mailRes.error || '自动拉取验证码失败');
+
+        w.stage = REBIND_Q.alsoChange2fa ? '校验并换 2FA' : '校验验证码';
+        item.stage = w.stage;
+        const verRes = await protocolLib.protocolRebindVerify({
+          stateFile: w.protoStateFile,
+          code: mailRes.code,
+          proxy,
+          timeoutSec: st.protocolTimeoutSec,
+          alsoChange2fa: !!REBIND_Q.alsoChange2fa,
+          logoutAll: true,
+          pythonPath: st.protocolPython,
+          onLog: (m) => pushLog(`[换绑${slot}] ${m}`),
+          onPendingSecret: (sec) => {
+            store.savePendingEnroll({ email: item.newEmail, secret: sec, mode: 'protocol', createdAt: new Date().toISOString() });
+          },
+          onSpawn: trackProc,
+        });
+        if (!verRes.ok) throw new Error(verRes.message || '纯协议验证码校验失败');
+
+        try {
+          store.renameEmail(item.email, item.newEmail, { password: item.password, secret: item.secret || undefined });
+        } catch (e) {
+          pushLog(`[换绑${slot}] [warn] 更新仓库失败：${e.message}`);
+        }
+        let changed2fa = false;
+        let newSecret = '';
+        if (verRes.changed2fa && verRes.new_secret) {
+          newSecret = totp.normalizeSecret(verRes.new_secret);
+          changed2fa = true;
+          item.changed2fa = true;
+          item.newSecret = newSecret;
+          store.addOrUpdate({ email: item.newEmail, password: item.password, secret: newSecret });
+          store.clearPendingEnroll();
+          try { store.markTwofaChanged(item.newEmail); } catch {}
+        } else if (verRes.warn) {
+          item.warn = verRes.warn;
+        }
+        try {
+          store.appendRebindHistory({ oldEmail: item.email, newEmail: item.newEmail, changed2fa, newSecretPresent: !!newSecret });
+        } catch {}
+        item.status = 'done';
+        item.stage = changed2fa ? '已完成（换邮+2FA）' : '已完成（纯协议）';
+        pushLog(`[换绑${slot}] 完成 ✅ ${item.email} → ${item.newEmail}${changed2fa ? '（已同步更换 2FA）' : ''}`);
+        return;
+      }
+
       const r = await beginEmailRebind(creds, item.newEmail, w.ctl);
       w.browser = r.browser; w.context = r.context; w.page = r.page;
       if (!sentAtSec) sentAtSec = Date.now() / 1000;
@@ -1836,6 +2203,7 @@ async function handleRebindBatchAdd(req, res) {
 
 async function handleRebindBatchStart(req, res) {
   const b = await readBody(req);
+  const engine = normEngine(b.engine);
   if (rebindBatchBusy()) return json(res, 409, { error: '批量换绑队列已经在运行中。' });
   if (['phase1', 'codex', 'rebind_running', 'rebind_code'].includes(S.phase)) {
     return json(res, 409, { error: '当前有单账号任务或换绑会话在进行，请先结束或取消。' });
@@ -1848,11 +2216,17 @@ async function handleRebindBatchStart(req, res) {
 
   const st = store.loadSettings();
   const needSite = pending.filter((x) => !x.secret);
+  if (engine === 'protocol' && needSite.length) {
+    return json(res, 400, { error: `纯协议模式要求所有旧账号都带 2FA 密钥（有 ${needSite.length} 个缺失）。` });
+  }
   if (needSite.length && !st.twofaSiteUrl) {
     return json(res, 400, { error: `有 ${needSite.length} 个旧账号没填 2FA 密钥，且未配置 2FA 网站。` });
   }
 
-  REBIND_Q.concurrency = Math.min(5, Math.max(1, parseInt(b.concurrency, 10) || 2));
+  const maxSlots = engine === 'protocol' ? 20 : 5;
+  const defaultSlots = engine === 'protocol' ? (parseInt(st.protocolSlots, 10) || 5) : 2;
+  REBIND_Q.engine = engine;
+  REBIND_Q.concurrency = Math.min(maxSlots, Math.max(1, parseInt(b.concurrency, 10) || defaultSlots));
   REBIND_Q.alsoChange2fa = !!b.alsoChange2fa;
   REBIND_Q.running = true;
   REBIND_Q.stopRequested = false;
@@ -1860,9 +2234,9 @@ async function handleRebindBatchStart(req, res) {
   await cleanupBrowser();
   S.phase = 'queue';
   S.error = '';
-  pushLog(`批量换绑邮箱启动：并发 ${REBIND_Q.concurrency}，待处理 ${pending.length} 对` + (REBIND_Q.alsoChange2fa ? '（完成后紧接着换 2FA）' : ''));
+  pushLog(`批量换绑邮箱启动（${engine === 'protocol' ? '纯协议' : '无痕 Chrome'}）：并发 ${REBIND_Q.concurrency}，待处理 ${pending.length} 对` + (REBIND_Q.alsoChange2fa ? '（完成后紧接着换 2FA）' : ''));
   fillRebindBatchSlots();
-  json(res, 200, { ok: true, concurrency: REBIND_Q.concurrency, total: pending.length });
+  json(res, 200, { ok: true, engine, concurrency: REBIND_Q.concurrency, total: pending.length });
 }
 
 async function handleRebindBatchStop(req, res) {
@@ -1919,6 +2293,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (u.pathname === '/' || u.pathname === '/index.html')) return serveStatic(res, 'index.html');
     if (req.method === 'GET' && u.pathname.startsWith('/public/')) return serveStatic(res, u.pathname.slice('/public/'.length));
     if (req.method === 'GET' && u.pathname === '/api/state') return json(res, 200, snapshot());
+    if (req.method === 'GET' && u.pathname === '/api/protocol/status') {
+      const info = await protocolLib.checkProtocolEnv(store.loadSettings());
+      return json(res, 200, info);
+    }
     if (req.method === 'GET' && u.pathname === '/api/debug') return await handleDebug(req, res);
     if (req.method === 'GET' && u.pathname === '/api/browser/frame') return await handleBrowserFrame(req, res, u);
     if (req.method === 'POST' && u.pathname === '/api/browser/click') return await handleBrowserInput(req, res, 'click');

@@ -1,0 +1,380 @@
+# -*- coding: utf-8 -*-
+"""Pure-protocol worker for ChatGPT 2FA rotation & email rebind.
+
+Reads a single JSON payload from stdin so credentials never appear on the
+command line. Streams UTF-8 lines to stdout:
+  [log] <message>
+  [pending] <new_totp_secret>
+  [result] <json>
+"""
+from __future__ import annotations
+
+import json
+import sys
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+
+def _configure_stdio() -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def _log(msg) -> None:
+    text = str(msg).replace("\r", " ").replace("\n", " ").strip()
+    if text:
+        print(f"[log] {text}", flush=True)
+
+
+def _pending(secret: str) -> None:
+    s = str(secret or "").strip()
+    if s:
+        print(f"[pending] {s}", flush=True)
+
+
+def _result(payload: dict) -> int:
+    print(f"[result] {json.dumps(payload, ensure_ascii=False)}", flush=True)
+    return 0 if payload.get("ok") else 1
+
+
+_CODE_MAP = {
+    "password_incorrect": ("LOGIN_FAILED", "登录失败：用户名或密码错误"),
+    "invalid_credentials": ("LOGIN_FAILED", "登录失败：用户名或密码错误"),
+    "invalid_password": ("LOGIN_FAILED", "登录失败：用户名或密码错误"),
+    "wrong_password": ("LOGIN_FAILED", "登录失败：用户名或密码错误"),
+    "incorrect_password": ("LOGIN_FAILED", "登录失败：用户名或密码错误"),
+    "password_flow_unavailable": ("LOGIN_FAILED", "该账号只支持邮箱验证码登录，未开放密码通道"),
+    "password_missing": ("LOGIN_FAILED", "登录失败：缺少密码"),
+    "totp_invalid": ("MFA_FAILED", "2FA 校验失败：TOTP 密钥错误或本机时间不同步"),
+    "incorrect_code": ("MFA_FAILED", "2FA 校验失败：TOTP 密钥错误或本机时间不同步"),
+    "totp_factor_missing": ("MFA_FAILED", "2FA 校验失败：未识别到 2FA 因子 factor_id"),
+    "phone_required": ("PHONE_REQUIRED", "该账号要求手机号验证，纯协议无法自动完成"),
+    "phone_verification_required": ("PHONE_REQUIRED", "该账号要求手机号验证，纯协议无法自动完成"),
+    "email_verification_required": ("EMAIL_VERIFY_REQUIRED", "该账号要求邮箱验证码验证，纯协议无法自动完成"),
+    "proxy_error": ("PROXY_ERROR", "网络/代理连接失败，请检查代理配置"),
+    "rate_limited": ("RATE_LIMITED", "触发上游限流（429），请稍后重试或降低并发"),
+    "challenge_blocked": ("CHALLENGE_BLOCKED", "被 Cloudflare 人机校验拦截，请更换干净代理或切换「无痕 Chrome」模式"),
+    "NOT_ELIGIBLE": ("NOT_ELIGIBLE", "该账号当前不能换绑邮箱"),
+    "not_eligible": ("NOT_ELIGIBLE", "该账号当前不能换绑邮箱"),
+    "ELIGIBILITY_FAILED": ("ELIGIBILITY_FAILED", "查询换绑资格失败"),
+    "BEGIN_FAILED": ("BEGIN_FAILED", "向新邮箱发送验证码失败"),
+    "VERIFY_FAILED": ("VERIFY_FAILED", "验证码校验失败"),
+    "invalid_email": ("LOGIN_FAILED", "旧邮箱格式不正确"),
+    "invalid_new_email": ("BEGIN_FAILED", "新邮箱格式不正确"),
+    "same_email": ("BEGIN_FAILED", "新邮箱不能与旧邮箱相同"),
+}
+
+
+class _CodeErr(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def _map_error(exc: Exception, default_code: str = "FAILED") -> tuple[str, str]:
+    raw = str(getattr(exc, "code", "") or "").strip()
+    msg = str(exc).strip() or type(exc).__name__
+    if raw in _CODE_MAP:
+        code, hint = _CODE_MAP[raw]
+        if raw in ("NOT_ELIGIBLE", "ELIGIBILITY_FAILED", "BEGIN_FAILED", "VERIFY_FAILED", "invalid_new_email", "same_email"):
+            return code, msg
+        if raw in ("proxy_error", "totp_invalid", "challenge_blocked"):
+            return code, f"{hint}（{msg}）"
+        return code, hint
+    if raw:
+        return raw.upper(), msg
+    return default_code, msg
+
+
+def _cookie_list(cookies) -> list[dict]:
+    out = []
+    try:
+        for ck in list(cookies.jar):
+            out.append({
+                "domain": getattr(ck, "domain", "") or "",
+                "path": getattr(ck, "path", "/") or "/",
+                "name": getattr(ck, "name", "") or "",
+                "value": getattr(ck, "value", "") or "",
+            })
+    except Exception:
+        pass
+    return out
+
+
+def _timeout(v) -> float:
+    try:
+        return max(10.0, min(180.0, float(v)))
+    except Exception:
+        return 40.0
+
+
+def _restore_rebind_session(state_file: str, proxy: str, timeout: float):
+    from gpt2fa.email_rebind import EmailRebindSession
+    from gpt2fa.protocol_login import ProtocolSession
+
+    path = Path(state_file)
+    if not path.exists():
+        raise _CodeErr("STATE_MISSING")
+    state = json.loads(path.read_text(encoding="utf-8"))
+    use_proxy = str(proxy or state.get("proxy") or "").strip()
+    ps = ProtocolSession(proxy=use_proxy, timeout=timeout, log=_log)
+    ps.device_id = str(state.get("device_id") or ps.device_id)
+    for ck in state.get("cookies") or []:
+        try:
+            ps.session.cookies.set(
+                ck["name"],
+                ck["value"],
+                domain=ck.get("domain") or "",
+                path=ck.get("path") or "/",
+            )
+        except Exception:
+            pass
+    session = EmailRebindSession(
+        ps,
+        state.get("access_token") or "",
+        state.get("account_id") or "",
+        state.get("old_email") or "",
+        state.get("new_email") or "",
+    )
+    return state, session
+
+
+def cmd_check(_payload: dict) -> int:
+    import curl_cffi
+    from gpt2fa import fingerprint, rebind, email_rebind, chatgpt_ops, protocol_login  # noqa: F401
+
+    return _result({
+        "ok": True,
+        "python": sys.executable,
+        "curl_cffi": getattr(curl_cffi, "__version__", "unknown"),
+        "impersonate": str(getattr(fingerprint, "IMPERSONATE", "")),
+    })
+
+
+def cmd_rotate2fa(payload: dict) -> int:
+    from gpt2fa.rebind import rebind_account
+
+    email = str(payload.get("email") or "").strip()
+    password = str(payload.get("password") or "")
+    totp_secret = str(payload.get("totp_secret") or "").strip()
+    proxy = str(payload.get("proxy") or "").strip()
+    timeout = _timeout(payload.get("timeout", 40))
+    logout_all = bool(payload.get("logout_all", True))
+
+    if not email or not password or not totp_secret:
+        return _result({"ok": False, "code": "INVALID_INPUT", "message": "纯协议改 2FA 必须提供邮箱、密码和当前 2FA 密钥"})
+
+    try:
+        outcome = rebind_account(
+            email=email,
+            password=password,
+            totp_secret=totp_secret,
+            proxy=proxy,
+            timeout=timeout,
+            clear_chats=False,
+            logout_all=logout_all,
+            log=_log,
+            on_enrolled=_pending,
+            on_activated=lambda _sec: None,
+        )
+    except Exception as exc:
+        code, msg = _map_error(exc, "ROTATE_FAILED")
+        return _result({"ok": False, "code": code, "message": msg})
+
+    new_secret = str(getattr(outcome, "new_secret", "") or "").strip()
+    if not getattr(outcome, "ok", False) or not new_secret:
+        raw_code = str(getattr(outcome, "error_code", "") or "ROTATE_FAILED")
+        raw_msg = str(getattr(outcome, "error", "") or "2FA 更换失败")
+        code, hint = _map_error(_CodeErr(raw_code), "ROTATE_FAILED")
+        message = hint if (not raw_msg or raw_msg == raw_code or raw_msg == hint) else f"{hint}（{raw_msg}）"
+        return _result({
+            "ok": False,
+            "code": code,
+            "message": message,
+            "new_secret": new_secret,
+        })
+
+    plan_info = getattr(outcome, "plan", {}) or {}
+    plan_type = str(plan_info.get("primary_plan") or plan_info.get("planType") or "")
+    logged_out = int(getattr(outcome, "logged_out_devices", 0) or 0)
+    _log("纯协议 2FA 更换成功")
+    return _result({
+        "ok": True,
+        "email": email,
+        "new_secret": new_secret,
+        "plan_type": plan_type,
+        "logged_out_devices": logged_out,
+    })
+
+
+def cmd_rebind_begin(payload: dict) -> int:
+    from gpt2fa.email_rebind import begin_email_rebind
+
+    old_email = str(payload.get("old_email") or "").strip()
+    password = str(payload.get("password") or "")
+    totp_secret = str(payload.get("totp_secret") or "").strip()
+    new_email = str(payload.get("new_email") or "").strip().lower()
+    proxy = str(payload.get("proxy") or "").strip()
+    timeout = _timeout(payload.get("timeout", 40))
+    state_file = str(payload.get("state_file") or "").strip()
+
+    if not old_email or not password or not totp_secret or not new_email or not state_file:
+        return _result({"ok": False, "code": "INVALID_INPUT", "message": "纯协议换绑缺少必要参数"})
+
+    try:
+        session = begin_email_rebind(
+            email=old_email,
+            password=password,
+            totp_secret=totp_secret,
+            new_email=new_email,
+            proxy=proxy,
+            timeout=timeout,
+            log=_log,
+        )
+    except Exception as exc:
+        code, msg = _map_error(exc, "REBIND_FAILED")
+        return _result({"ok": False, "code": code, "message": msg})
+
+    state = {
+        "version": 1,
+        "old_email": session.old_email,
+        "new_email": session.new_email,
+        "access_token": session.access_token,
+        "account_id": session.account_id,
+        "device_id": session.device_id,
+        "proxy": proxy,
+        "cookies": _cookie_list(session.ps.session.cookies),
+    }
+    p = Path(state_file)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    return _result({"ok": True, "old_email": session.old_email, "new_email": session.new_email, "state_file": state_file})
+
+
+def cmd_rebind_resend(payload: dict) -> int:
+    from gpt2fa.email_rebind import resend_email_rebind_code
+
+    state_file = str(payload.get("state_file") or "").strip()
+    proxy = str(payload.get("proxy") or "").strip()
+    timeout = _timeout(payload.get("timeout", 40))
+    try:
+        state, session = _restore_rebind_session(state_file, proxy, timeout)
+        resend_email_rebind_code(session)
+        state["cookies"] = _cookie_list(session.ps.session.cookies)
+        Path(state_file).write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        code, msg = _map_error(exc, "BEGIN_FAILED")
+        return _result({"ok": False, "code": code, "message": msg})
+
+    return _result({"ok": True, "new_email": state.get("new_email", "")})
+
+
+def cmd_rebind_verify(payload: dict) -> int:
+    from gpt2fa.email_rebind import verify_email_rebind
+    from gpt2fa.chatgpt_ops import BackendClient, rebind_totp, logout_all_devices
+
+    state_file = str(payload.get("state_file") or "").strip()
+    code_str = str(payload.get("code") or "").strip()
+    proxy = str(payload.get("proxy") or "").strip()
+    timeout = _timeout(payload.get("timeout", 40))
+    also_change_2fa = bool(payload.get("also_change_2fa", False))
+    logout_all = bool(payload.get("logout_all", True))
+
+    try:
+        state, session = _restore_rebind_session(state_file, proxy, timeout)
+    except Exception as exc:
+        code, msg = _map_error(exc, "STATE_MISSING")
+        return _result({"ok": False, "code": code, "message": msg})
+
+    try:
+        verify_email_rebind(session, code_str)
+    except Exception as exc:
+        raw = str(getattr(exc, "code", "") or "")
+        if not raw and "代理" in str(exc):
+            exc.code = "proxy_error"
+        code, msg = _map_error(exc, "VERIFY_FAILED")
+        return _result({"ok": False, "code": code, "message": msg})
+
+    old_email = str(state.get("old_email") or "")
+    new_email = str(state.get("new_email") or "")
+    _log(f"纯协议邮箱换绑成功：{old_email} → {new_email}")
+
+    changed2fa = False
+    new_secret = ""
+    warn = ""
+    if also_change_2fa:
+        _log("开始在同一会话内顺带更换 2FA…")
+        try:
+            client = BackendClient(session.ps, session.access_token, log=_log)
+            res = rebind_totp(client, log=_log, on_enrolled=_pending)
+            new_secret = str(getattr(res, "new_secret", "") or "").strip()
+            if not new_secret:
+                raise RuntimeError("未返回新 2FA 密钥")
+            changed2fa = True
+            _log("顺带更换 2FA 成功")
+            if logout_all:
+                try:
+                    n = logout_all_devices(client, log=_log)
+                    _log(f"已退出其他/全部设备会话：{n}")
+                except Exception as exc:
+                    _log(f"[warn] 退出设备会话失败：{exc}")
+        except Exception as exc:
+            c2, m2 = _map_error(exc, "ROTATE_FAILED")
+            warn = f"邮箱已换绑成功，但顺带改 2FA 失败（{c2}）：{m2}"
+            _log(f"[warn] {warn}")
+
+    # Only delete state file after verify succeeds
+    try:
+        Path(state_file).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    return _result({
+        "ok": True,
+        "old_email": old_email,
+        "new_email": new_email,
+        "changed2fa": changed2fa,
+        "new_secret": new_secret,
+        "warn": warn,
+    })
+
+
+COMMANDS = {
+    "check": cmd_check,
+    "rotate2fa": cmd_rotate2fa,
+    "rebind-begin": cmd_rebind_begin,
+    "rebind-resend": cmd_rebind_resend,
+    "rebind-verify": cmd_rebind_verify,
+}
+
+
+def main() -> int:
+    _configure_stdio()
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw or "{}")
+    except Exception as exc:
+        return _result({"ok": False, "code": "BAD_STDIN", "message": f"解析输入 JSON 失败: {exc}"})
+
+    cmd = str(payload.get("cmd") or "").strip()
+    fn = COMMANDS.get(cmd)
+    if not fn:
+        return _result({"ok": False, "code": "UNKNOWN_CMD", "message": f"未知命令: {cmd}"})
+
+    try:
+        return int(fn(payload) or 0)
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        return _result({"ok": False, "code": "UNEXPECTED", "message": f"{type(exc).__name__}: {exc}"})
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

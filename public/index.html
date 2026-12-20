@@ -253,15 +253,14 @@ dialog .head { overflow-wrap:anywhere }
     <div class="metrics">
       <span id="status" role="status">连接中</span>
       <button data-view="codex" title="打开 Codex 回传">Codex 回传</button>
-      <button data-view="queue" title="查看队列占用的浏览器槽位">队列槽位<b id="slotCount">— / 5</b></button>
+      <button data-view="twofa" title="查看活跃槽位">活跃槽位<b id="slotCount">— / 5</b></button>
     </div>
   </div>
   <nav class="wrap" aria-label="主导航">
-    <button data-view="single" aria-current="page"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>单账号</button>
+    <button data-view="twofa" aria-current="page"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5Z"/><path d="m9 12 2 2 4-4"/></svg>修改 2FA</button>
     <button data-view="rebind"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>换绑邮箱</button>
-    <button data-view="queue"><svg viewBox="0 0 24 24"><path d="M8 5h13M8 12h13M8 19h13M3 5h.5M3 12h.5M3 19h.5"/></svg>批量队列</button>
-    <button data-view="codex"><svg viewBox="0 0 24 24"><path d="m5 8 4-4M5 8l4 4M5 8h10a6 6 0 0 1 0 12H9"/></svg>Codex 回传</button>
     <button data-view="vault"><svg viewBox="0 0 24 24"><path d="M4 9v11h16V9M2 4h20v5H2zM10 13h4"/></svg>账号仓库</button>
+    <button data-view="codex"><svg viewBox="0 0 24 24"><path d="m5 8 4-4M5 8l4 4M5 8h10a6 6 0 0 1 0 12H9"/></svg>Codex 回传</button>
     <button data-view="export"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg>sub2api 导出</button>
     <button data-view="logs"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h4"/></svg>运行日志</button>
     <button data-view="settings"><svg viewBox="0 0 24 24"><path d="M4 7h6m5 0h5M4 17h10m5 0h1"/><circle cx="12.5" cy="7" r="2.5"/><circle cx="16.5" cy="17" r="2.5"/></svg>设置</button>
@@ -280,7 +279,22 @@ dialog .head { overflow-wrap:anywhere }
       </div>
       <ol id="steps" aria-label="当前进度"></ol>
     </section>
-    <div class="stack" data-page="single">
+    <div class="stack" data-page="twofa">
+      <section class="panel pad">
+        <div class="spread" style="flex-wrap:wrap;gap:10px">
+          <div class="actions">
+            <button id="tfaModeSingleBtn" class="primary small" type="button">单账号</button>
+            <button id="tfaModeBatchBtn" class="small" type="button">批量队列</button>
+          </div>
+          <div class="actions">
+            <span class="note">执行引擎</span>
+            <button id="tfaEngChromeBtn" class="primary small" type="button">无痕 Chrome</button>
+            <button id="tfaEngProtoBtn" class="small" type="button">纯协议</button>
+            <span id="tfaProtoBadge" class="tag" title="纯协议引擎状态">检测中</span>
+          </div>
+        </div>
+      </section>
+      <div id="tfaSingleWrap" class="stack">
       <section id="formCard" class="panel">
         <div class="head spread"><h2>账号信息</h2><button class="text" data-view="vault">从仓库选择</button></div>
         <div class="quick field">
@@ -312,18 +326,47 @@ dialog .head { overflow-wrap:anywhere }
         <details id="secretDetails"><summary>查看密钥与 otpauth 链接</summary><div class="stack compact"><code id="outSecret"></code><code id="outOtpauth"></code></div></details>
         <small>保存在本机 data/accounts.json 和 data/2fa-&lt;邮箱&gt;.txt</small>
       </section>
+      </div>
+      <div id="tfaBatchWrap" class="stack" hidden>
+      <section class="panel" id="queueCard">
+        <div class="head spread"><h2>批量添加（修改 2FA）</h2><div class="actions"><button class="text" id="gotoBatchRebindBtn" type="button">去批量换绑邮箱 →</button><button class="text" data-view="settings">引擎与网站设置</button></div></div>
+        <div class="pad stack compact">
+          <div class="field"><label for="queueText">每行一个账号</label><textarea id="queueText" class="codeInput" rows="4" spellcheck="false" autocomplete="off" placeholder="邮箱----密码----当前 2FA 密钥&#10;邮箱----密码（仅无痕 Chrome + 2FA 网站可用）"></textarea></div>
+          <div class="spread"><button id="queueAddBtn" disabled>添加到队列</button><span class="note" id="queueMsg" role="status"></span></div>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="head spread"><h2>队列进度</h2><div class="actions"><button class="primary" id="queueStartBtn" disabled>开始执行</button><button id="queueStopBtn" disabled title="仅停止补位，已开始的账号继续执行">停止补位</button></div></div>
+        <div class="pad stack compact">
+          <div class="spread"><strong id="queueProgress">0 / 0</strong><span class="note" id="queuePercent">0%</span></div>
+          <div id="queueBar" class="qbar" role="progressbar" aria-label="已结束的队列项" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="queueBarFill"></i></div>
+          <div class="note" id="queueSummary"></div>
+          <div class="note" id="queueHint"></div>
+          <div class="note" id="queueSlotsInfo"></div>
+        </div>
+        <div class="list" id="queueList"></div>
+        <div class="foot actions"><button class="text quiet" id="queueClearDoneBtn" title="移除已完成及失败记录" disabled>清除已完成</button><button class="text danger" id="queueClearBtn" disabled>清空队列</button></div>
+      </section>
+      </div>
     </div>
     <div class="stack" data-page="rebind" hidden>
       <section class="panel pad">
-        <div class="actions">
-          <button id="rbModeSingleBtn" class="primary small" type="button">单账号换绑</button>
-          <button id="rbModeBatchBtn" class="small" type="button">批量换绑队列（自动接码）</button>
-          <span class="note" style="margin-left:auto">支持 1–5 路无痕 Chrome 并发</span>
+        <div class="spread" style="flex-wrap:wrap;gap:10px">
+          <div class="actions">
+            <button id="rbModeSingleBtn" class="primary small" type="button">单账号</button>
+            <button id="rbModeBatchBtn" class="small" type="button">批量队列（自动接码）</button>
+          </div>
+          <div class="actions">
+            <span class="note">执行引擎</span>
+            <button id="rbEngChromeBtn" class="primary small" type="button">无痕 Chrome</button>
+            <button id="rbEngProtoBtn" class="small" type="button">纯协议</button>
+            <span id="rbProtoBadge" class="tag" title="纯协议引擎状态">检测中</span>
+          </div>
         </div>
       </section>
       <div id="rbSingleWrap" class="stack">
       <section id="rebindFormCard" class="panel">
-        <div class="head spread"><h2>换绑邮箱（无痕 Chrome）</h2><button class="text" data-view="vault">从仓库选择</button></div>
+        <div class="head spread"><h2 id="rebindCardTitle">换绑邮箱</h2><button class="text" data-view="vault">从仓库选择</button></div>
         <div class="quick field">
           <label for="rebindQuickInput">快捷粘贴</label>
           <div class="row"><input type="password" id="rebindQuickInput" autocomplete="off" placeholder="旧邮箱----密码----当前2FA（或末尾再加 ----新邮箱）"><button id="rebindQuickFillBtn">填入表单</button></div>
@@ -349,7 +392,7 @@ dialog .head { overflow-wrap:anywhere }
             </div>
           </details>
           <div class="note" id="rebindMailModeHint" role="status">未填接码 Token，发码后将在本页手动填写验证码。</div>
-          <label class="mode"><input type="checkbox" id="rebindAlso2fa"><span>换绑成功后紧接着更换 2FA 并退出其他会话<br><small>复用同一个已登录的无痕 Chrome 会话，无需重新登录。</small></span></label>
+          <label class="mode"><input type="checkbox" id="rebindAlso2fa"><span>换绑成功后紧接着更换 2FA 并退出其他会话<br><small>复用同一个已登录会话（无痕 Chrome 或纯协议），无需重新登录。</small></span></label>
         </div>
         <div class="foot stack compact">
           <div class="actions"><button class="primary" id="rebindBeginBtn" disabled>开始换绑（登录并发送验证码）</button></div>
@@ -420,27 +463,6 @@ dialog .head { overflow-wrap:anywhere }
           </div>
         </section>
       </div>
-    </div>
-    <div class="stack" data-page="queue" hidden>
-      <section class="panel" id="queueCard">
-        <div class="head spread"><h2>批量添加</h2><div class="actions"><button class="text" id="gotoBatchRebindBtn" type="button">批量换绑邮箱 →</button><button class="text" data-view="settings">2FA 网站设置</button></div></div>
-        <div class="pad stack compact">
-          <div class="field"><label for="queueText">每行一个账号</label><textarea id="queueText" class="codeInput" rows="4" spellcheck="false" autocomplete="off" placeholder="邮箱----密码----当前 2FA 密钥&#10;邮箱----密码（需配置 2FA 网站）"></textarea></div>
-          <div class="spread"><button id="queueAddBtn" disabled>添加到队列</button><span class="note" id="queueMsg" role="status"></span></div>
-        </div>
-      </section>
-      <section class="panel">
-        <div class="head spread"><h2>队列进度</h2><div class="actions"><button class="primary" id="queueStartBtn" disabled>开始执行</button><button id="queueStopBtn" disabled title="仅停止补位，已开始的账号继续执行">停止补位</button></div></div>
-        <div class="pad stack compact">
-          <div class="spread"><strong id="queueProgress">0 / 0</strong><span class="note" id="queuePercent">0%</span></div>
-          <div id="queueBar" class="qbar" role="progressbar" aria-label="已结束的队列项" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="queueBarFill"></i></div>
-          <div class="note" id="queueSummary"></div>
-          <div class="note" id="queueHint"></div>
-          <div class="note" id="queueSlotsInfo"></div>
-        </div>
-        <div class="list" id="queueList"></div>
-        <div class="foot actions"><button class="text quiet" id="queueClearDoneBtn" title="移除已回传及失败记录" disabled>清除已完成</button><button class="text danger" id="queueClearBtn" disabled>清空队列</button></div>
-      </section>
     </div>
     <div class="stack" data-page="codex" hidden>
       <section id="codexCard" class="panel">
@@ -569,6 +591,19 @@ dialog .head { overflow-wrap:anywhere }
         <div class="field"><label for="setKeepAlive">浏览器保留倒计时（分钟）</label><input id="setKeepAlive" type="number" min="1" max="240" step="1" value="30" disabled><small>改完 2FA 后浏览器保留多久；倒计时结束自动关闭并释放槽位。默认 30。</small></div>
       </div>
     </div>
+    <div class="head spread" style="border-top:1px solid var(--line)"><h2>纯协议引擎设置（curl_cffi）</h2><button class="text" id="protoCheckBtn" type="button">重新检测</button></div>
+    <div class="pad stack">
+      <div class="note" id="protoStatusText" role="status">正在检测纯协议环境…</div>
+      <div class="fields">
+        <div class="field"><label for="setProtoProxy">代理模式</label><input id="setProtoProxy" type="text" autocomplete="off" spellcheck="false" placeholder="auto / direct / http://127.0.0.1:端口" disabled><small>填 <code>auto</code> 自动读取环境变量或 Windows 系统代理（不写死端口）；填 <code>direct</code> 直连。</small></div>
+        <div class="field"><label for="setProtoPython">Python 路径（可选）</label><input id="setProtoPython" type="text" autocomplete="off" spellcheck="false" placeholder="留空自动探测 .venv 或全局 python" disabled></div>
+      </div>
+      <div class="field"><label for="setProtoProxyPool">代理池（可选，每行一个，批量并发自动轮询）</label><textarea id="setProtoProxyPool" class="codeInput" rows="3" spellcheck="false" autocomplete="off" placeholder="http://user:pass@host:port&#10;socks5h://host:port" disabled></textarea><small>填了代理池后将优先按轮询使用，覆盖上方单代理设置。</small></div>
+      <div class="fields">
+        <div class="field"><label for="setProtoSlots">纯协议并发上限</label><input id="setProtoSlots" type="number" min="1" max="20" step="1" value="5" disabled><small>纯协议批量改 2FA / 批量换绑默认并发（1–20）；建议配合代理池。</small></div>
+        <div class="field"><label for="setProtoTimeout">单次请求超时（秒）</label><input id="setProtoTimeout" type="number" min="15" max="180" step="1" value="40" disabled><small>默认 40 秒。</small></div>
+      </div>
+    </div>
     <div class="foot actions"><button id="siteSaveBtn" class="primary" disabled>保存设置</button><button id="siteReload">重新读取</button><span id="siteMsg" class="note" role="status"></span></div>
   </section>
 </main>
@@ -592,14 +627,15 @@ const $ = id => document.getElementById(id);
 const all = selector => Array.from(document.querySelectorAll(selector));
 const stepLabels = {login:'登录',security:'检查 MFA',mfa:'激活新验证器',save:'保存新密钥',logoutother:'退出其他会话',codex:'Codex 回传（可选）'};
 const phaseLabels = {idle:'空闲',phase1:'修改中',ready:'待回传',codex:'回传中',done:'已完成',error:'出错',cancelled:'已取消',queue:'队列运行中',expired:'已过期',rebind_running:'换绑中',rebind_code:'待填验证码',rebind_done:'换绑完成'};
-const itemLabels = {pending:'等待',running:'改 2FA 中',waiting:'待回传',exporting:'导出中',codex:'回传中',returned:'已回传',consumed:'已导出',failed:'失败',expired:'已过期'};
+const itemLabels = {pending:'等待',running:'改 2FA 中',waiting:'待回传',exporting:'导出中',codex:'回传中',returned:'已回传',consumed:'已导出',done:'已完成',failed:'失败',expired:'已过期'};
 const workerLabels = {running:'改 2FA 中',ready:'待回传',exporting:'导出中',codex:'回传中',error:'出错'};
 const phaseTextExtra = {expired:'已过期（浏览器已自动关闭）'};
-const emptyQueue = {items:[],workers:[],active:0,limit:5,total:0,pending:0,inProgress:0,waiting:0,codex:0,consumed:0,failed:0,expired:0,returned:0};
-const emptyRebindBatch = {running:false,stopRequested:false,concurrency:2,alsoChange2fa:false,active:0,total:0,pending:0,inProgress:0,done:0,failed:0,workers:[],items:[]};
-let state = {phase:'idle',steps:{},logs:[],queue:emptyQueue,quota:{available:[],used:[]},limits:{queueSlots:5,exportSlots:5,keepAliveMinutes:30},export:null,rebind:{stage:'idle',oldEmail:'',newEmail:'',alsoChange2fa:false,autoMail:false,message:'',error:'',newSecret:'',history:[]},rebindBatch:emptyRebindBatch,deadline:0,remainingMs:0};
-let rebindSubMode = 'single', rebindBatchSig = '';
-let online = false, view = 'single', firstState = true, command = '', savingSite = false, siteReady = false;
+const emptyQueue = {items:[],workers:[],active:0,limit:5,engine:'chrome',total:0,pending:0,inProgress:0,waiting:0,codex:0,consumed:0,done:0,failed:0,expired:0,returned:0};
+const emptyRebindBatch = {running:false,stopRequested:false,engine:'chrome',concurrency:2,alsoChange2fa:false,active:0,total:0,pending:0,inProgress:0,done:0,failed:0,workers:[],items:[]};
+let state = {phase:'idle',engine:'chrome',steps:{},logs:[],queue:emptyQueue,quota:{available:[],used:[]},limits:{queueSlots:5,exportSlots:5,keepAliveMinutes:30,protocolSlots:5,protocolTimeoutSec:40},export:null,rebind:{stage:'idle',engine:'chrome',oldEmail:'',newEmail:'',alsoChange2fa:false,autoMail:false,message:'',error:'',newSecret:'',history:[]},rebindBatch:emptyRebindBatch,deadline:0,remainingMs:0};
+let twofaSubMode = 'single', twofaEngine = 'chrome', rbEngine = 'chrome', rebindSubMode = 'single', rebindBatchSig = '';
+let protoStatus = { ok: false, checked: false, curl_cffi: '', python: '', effectiveProxy: '', poolCount: 0, error: '' };
+let online = false, view = 'twofa', firstState = true, command = '', savingSite = false, siteReady = false;
 let savedUrl = '', toastTimer = 0, pollTimer = 0, pollVersion = 0;
 let accounts = [], vaultReady = false, vaultError = '', vaultVersion = 0;
 let rows = [], selected = new Set(), deleteTargets = [], deleting = false, passwordTimer = 0;
@@ -659,7 +695,77 @@ async function act(path, body = {}, done) {
   } catch (e) { toast(e.message, true); }
   finally { command = ''; controls(); }
 }
+function setTwofaSubMode(mode) {
+  twofaSubMode = mode === 'batch' ? 'batch' : 'single';
+  $('tfaSingleWrap').hidden = twofaSubMode !== 'single';
+  $('tfaBatchWrap').hidden = twofaSubMode !== 'batch';
+  $('tfaModeSingleBtn').classList.toggle('primary', twofaSubMode === 'single');
+  $('tfaModeBatchBtn').classList.toggle('primary', twofaSubMode === 'batch');
+  renderHeader(); controls();
+}
+function setTwofaEngine(eng) {
+  twofaEngine = eng === 'protocol' ? 'protocol' : 'chrome';
+  $('tfaEngChromeBtn').classList.toggle('primary', twofaEngine === 'chrome');
+  $('tfaEngProtoBtn').classList.toggle('primary', twofaEngine === 'protocol');
+  updateBrowserView(); renderHeader(); controls();
+}
+function rebuildRbConcurrencyOptions() {
+  const sel = $('rbBatchConcurrency');
+  if (!sel) return;
+  const max = rbEngine === 'protocol' ? 20 : 5;
+  const cur = Number(sel.value) || (rbEngine === 'protocol' ? ((state.limits && state.limits.protocolSlots) || 5) : 2);
+  const picked = Math.min(max, Math.max(1, cur));
+  const opts = rbEngine === 'protocol' ? [1,2,3,5,8,10,15,20] : [1,2,3,4,5];
+  if (!opts.includes(picked)) opts.push(picked), opts.sort((a,b)=>a-b);
+  sel.replaceChildren(...opts.map(n => new Option(String(n), String(n))));
+  sel.value = String(picked);
+}
+function setRebindEngine(eng) {
+  rbEngine = eng === 'protocol' ? 'protocol' : 'chrome';
+  $('rbEngChromeBtn').classList.toggle('primary', rbEngine === 'chrome');
+  $('rbEngProtoBtn').classList.toggle('primary', rbEngine === 'protocol');
+  text('rebindCardTitle', rbEngine === 'protocol' ? '换绑邮箱（纯协议）' : '换绑邮箱（无痕 Chrome）');
+  rebuildRbConcurrencyOptions();
+  updateBrowserView(); renderHeader(); controls();
+}
+function updateProtoBadges() {
+  const label = !protoStatus.checked ? '检测中' : protoStatus.ok ? `就绪 · ${protoStatus.curl_cffi}` : '未就绪';
+  const cls = !protoStatus.checked ? 'tag' : protoStatus.ok ? 'tag ok' : 'tag bad';
+  for (const id of ['tfaProtoBadge', 'rbProtoBadge']) {
+    const el = $(id);
+    if (!el) continue;
+    el.className = cls;
+    el.textContent = label;
+    el.title = protoStatus.ok
+      ? `curl_cffi ${protoStatus.curl_cffi} · 代理: ${protoStatus.effectiveProxy}${protoStatus.poolCount ? ' · 代理池 ' + protoStatus.poolCount + ' 条' : ''}`
+      : (protoStatus.error || '纯协议环境不可用，请检查 Python / curl_cffi');
+  }
+  const st = $('protoStatusText');
+  if (st) {
+    st.className = 'note ' + (protoStatus.ok ? 'success' : (protoStatus.checked ? 'error' : ''));
+    st.textContent = !protoStatus.checked ? '正在检测纯协议环境…'
+      : protoStatus.ok
+        ? `✅ 纯协议引擎就绪：curl_cffi ${protoStatus.curl_cffi}（${protoStatus.impersonate || 'chrome'}） · 当前出站：${protoStatus.effectiveProxy}${protoStatus.poolCount ? ' · 代理池 ' + protoStatus.poolCount + ' 条' : ''} · Python: ${protoStatus.python}`
+        : `❌ 纯协议引擎不可用：${protoStatus.error}`;
+  }
+}
+async function refreshProtoStatus() {
+  try {
+    protoStatus = Object.assign({ checked: true }, await request('/api/protocol/status'));
+  } catch (e) {
+    protoStatus = { ok: false, checked: true, error: e.message || '检测失败' };
+  }
+  updateProtoBadges(); controls();
+}
+$('tfaModeSingleBtn').onclick = () => setTwofaSubMode('single');
+$('tfaModeBatchBtn').onclick = () => setTwofaSubMode('batch');
+$('tfaEngChromeBtn').onclick = () => setTwofaEngine('chrome');
+$('tfaEngProtoBtn').onclick = () => setTwofaEngine('protocol');
+$('rbEngChromeBtn').onclick = () => setRebindEngine('chrome');
+$('rbEngProtoBtn').onclick = () => setRebindEngine('protocol');
 function navigate(page, scroll = true) {
+  if (page === 'single') { setTwofaSubMode('single'); page = 'twofa'; }
+  else if (page === 'queue') { setTwofaSubMode('batch'); page = 'twofa'; }
   if (!all('[data-page]').some(el => el.dataset.page === page)) return;
   if (expanded()) setBrowserExpanded(false);
   if (view !== page) maskPrivate();
@@ -673,10 +779,11 @@ function navigate(page, scroll = true) {
   if (activeTab && activeTab.parentElement.scrollWidth > activeTab.parentElement.clientWidth) {
     activeTab.scrollIntoView({block:'nearest',inline:'nearest'});
   }
-  $('workspace').hidden = !['single','rebind','queue','codex'].includes(view);
+  $('workspace').hidden = !['twofa','rebind','codex'].includes(view);
   if (view === 'rebind') { renderRebindVaultPick(); renderRebind(); }
   if (view === 'vault') { renderVault(); loadVault(); }
   if (view === 'export') { renderSelection(); loadExportStatus(); }
+  if (view === 'settings') { refreshProtoStatus(); }
   if (view === 'logs' && $('followLogs').checked) $('log').scrollTop = $('log').scrollHeight;
   renderHeader();
   updateBrowserView();
@@ -692,32 +799,33 @@ function controls() {
   const blocksStart = busy || sub || single || q.running;
   const hasLogin = !!$('email').value.trim() && !!$('password').value;
   const old = $('oldSecret').value.trim();
-  const canStart = hasLogin && !!(old || savedUrl);
+  const canStart = hasLogin && (twofaEngine === 'protocol' ? !!old : !!(old || savedUrl));
   const hasBrowser = s.browserOpen || q.active > 0 || rbQ.active > 0;
   const lockVault = !!(blocksStart || !vaultReady);
   const blocked = !online ? '正在连接本机服务' : sub ? '导出进行中' : single ? '当前任务尚未结束' : '';
-  const queueBlock = q.running ? '队列运行中' : q.active ? '仍有队列槽位占用' : '';
-  $('startBtn').disabled = !!(blocksStart || q.active || !canStart);
+  const queueBlock = q.running ? '队列运行中' : q.active ? '仍有活跃槽位占用' : '';
+  $('startBtn').disabled = !!(blocksStart || q.active || !canStart || (twofaEngine === 'protocol' && protoStatus.checked && !protoStatus.ok));
   const rbOld = $('rebindOldEmail').value.trim(), rbPw = $('rebindPassword').value, rbSec = $('rebindOldSecret').value.trim(), rbNew = $('rebindNewEmail').value.trim();
   const rbClientId = $('rebindMailClientId').value.trim(), rbRt = $('rebindMailRefreshToken').value.trim();
   const rbHasAuto = !!(rbClientId && rbRt.length >= 20) || !!(rbNew && /-{4,}|\t|\|/.test(rbNew));
-  const rbCanBegin = !!rbOld && !!rbPw && !!rbNew && !!(rbSec || savedUrl);
+  const rbCanBegin = !!rbOld && !!rbPw && !!rbNew && (rbEngine === 'protocol' ? !!rbSec : !!(rbSec || savedUrl));
   const rbAwait = s.phase === 'rebind_code';
   const rbServerAuto = !!(s.rebind && s.rebind.autoMail);
-  $('rebindBeginBtn').disabled = !!(blocksStart || q.active || !rbCanBegin);
+  $('rebindBeginBtn').disabled = !!(blocksStart || q.active || !rbCanBegin || (rbEngine === 'protocol' && protoStatus.checked && !protoStatus.ok));
   $('rebindQuickFillBtn').disabled = !$('rebindQuickInput').value.trim();
   $('rebindResendBtn').disabled = !!(busy || !rbAwait);
   $('rebindAutoPullBtn').hidden = !(rbServerAuto || (rbClientId && rbRt.length >= 20));
   $('rebindAutoPullBtn').disabled = !!(busy || !rbAwait);
   $('rebindVerifyBtn').disabled = !!(busy || !rbAwait || !$('rebindCodeInput').value.trim());
-  text('rebindBeginBtn', command === '/api/rebind/begin' ? '提交中…' : rbHasAuto ? '开始全自动换绑（登录→发码→自动接码）' : '开始换绑（登录并发送验证码）');
+  const rbEngTag = rbEngine === 'protocol' ? '纯协议' : 'Chrome';
+  text('rebindBeginBtn', command === '/api/rebind/begin' ? '提交中…' : rbHasAuto ? `开始全自动换绑（${rbEngTag}）` : `开始换绑（${rbEngTag} 登录并发送验证码）`);
   text('rebindVerifyBtn', command === '/api/rebind/verify' ? '校验中…' : '确认换绑');
   text('rebindMailModeHint', rbHasAuto ? '✓ 已识别自动接码凭证（clientId + refreshToken），发码后将自动收码并完成换绑。' : '未填接码 Token，发码后将在本页手动填写验证码。');
   $('rebindMailModeHint').classList.toggle('success', rbHasAuto);
-  text('rebindHint', blocked || queueBlock || (!rbCanBegin ? '填写旧邮箱、密码、新邮箱，以及当前 2FA 密钥（或先配置 2FA 网站）。' : rbHasAuto ? '全自动模式：登录 → 发码 → 自动接码 → 换绑；如弹 Cloudflare 可直接在右侧点击。' : '登录过程可在右侧浏览器画面实时查看；如弹出 Cloudflare 人机框，直接点击通过即可。'));
+  text('rebindHint', blocked || queueBlock || (!rbCanBegin ? (rbEngine === 'protocol' ? '纯协议模式必填旧邮箱、密码、当前 2FA 密钥与新邮箱。' : '填写旧邮箱、密码、新邮箱，以及当前 2FA 密钥（或先配置 2FA 网站）。') : (rbEngine === 'protocol' ? '纯协议高速执行；如遇 Cloudflare 拦截可一键切回「无痕 Chrome」。' : '登录过程可在右侧浏览器画面实时查看；如弹出 Cloudflare 人机框，直接点击通过即可。')));
   $('rbBatchAddBtn').disabled = !!(busy || !$('rbBatchOldText').value.trim() || !$('rbBatchNewText').value.trim());
   $('rbBatchImportVaultBtn').disabled = !accounts.some(a => a.password);
-  $('rbBatchStartBtn').disabled = !!(busy || sub || q.running || q.active > 0 || s.phase === 'phase1' || s.phase === 'codex' || s.codexBusy || s.phase === 'rebind_running' || s.phase === 'rebind_code' || rbBatchActive || !rbQ.pending);
+  $('rbBatchStartBtn').disabled = !!(busy || sub || q.running || q.active > 0 || s.phase === 'phase1' || s.phase === 'codex' || s.codexBusy || s.phase === 'rebind_running' || s.phase === 'rebind_code' || rbBatchActive || !rbQ.pending || (rbEngine === 'protocol' && protoStatus.checked && !protoStatus.ok));
   $('rbBatchStopBtn').disabled = !!(busy || !rbQ.running || rbQ.stopRequested);
   $('rbBatchConcurrency').disabled = !!(rbBatchActive);
   $('rbBatchAlso2fa').disabled = !!(rbBatchActive);
@@ -725,7 +833,7 @@ function controls() {
   $('rbBatchCopyFailBtn').disabled = !(rbQ.failed > 0);
   $('rbBatchClearDoneBtn').disabled = !!(busy || rbBatchActive || !(rbQ.done > 0 || rbQ.failed > 0));
   $('rbBatchClearAllBtn').disabled = !!(busy || rbBatchActive || !(rbQ.total > 0));
-  text('rbBatchHint', rbQ.running ? (rbQ.stopRequested ? '已停止补位，等待当前槽位完成…' : `正在并发换绑（${rbQ.active} / ${rbQ.concurrency} 槽位）；右侧画面下拉框可切换任意槽位过 Cloudflare。`) : rbQ.pending ? `已配对 ${rbQ.pending} 条待执行，点击「开始批量换绑」启动。` : '先粘贴旧账号和新邮箱接码池，按行 1:1 配对加入队列。');
+  text('rbBatchHint', rbQ.running ? (rbQ.stopRequested ? '已停止补位，等待当前槽位完成…' : `正在并发换绑（${rbQ.engine === 'protocol' ? '纯协议' : 'Chrome'} · ${rbQ.active} / ${rbQ.concurrency} 槽位）`) : rbQ.pending ? `已配对 ${rbQ.pending} 条待执行；当前选择「${rbEngine === 'protocol' ? '纯协议' : '无痕 Chrome'}」引擎。` : '先粘贴旧账号和新邮箱接码池，按行 1:1 配对加入队列。');
   $('quickSaveBtn').disabled = !!(busy || single || q.running || sub || !($('quickInput').value.trim() || hasLogin && old));
   $('quickFillBtn').disabled = !$('quickInput').value.trim();
   $('previewBtn').disabled = !old || !online || checkingSecret;
@@ -734,10 +842,10 @@ function controls() {
   $('resetBtn').disabled = !!(busy || single || sub || q.running);
   $('debugBtn').disabled = !online || !s.browserOpen || diagnosing;
   $('queueAddBtn').disabled = !!(busy || q.running || !$('queueText').value.trim());
-  $('queueStartBtn').disabled = !!(blocksStart || !q.pending);
+  $('queueStartBtn').disabled = !!(blocksStart || !q.pending || (twofaEngine === 'protocol' && protoStatus.checked && !protoStatus.ok));
   $('queueStopBtn').disabled = !!(busy || !q.running || q.stopRequested);
   $('queueClearBtn').disabled = !!(busy || q.running || q.active || !q.total);
-  $('queueClearDoneBtn').disabled = !!(busy || q.running || q.active || !(q.consumed + q.failed + (q.expired || 0)));
+  $('queueClearDoneBtn').disabled = !!(busy || q.running || q.active || !(q.consumed + (q.done || 0) + (q.returned || 0) + q.failed + (q.expired || 0)));
   $('quotaPick').disabled = !!(busy || single || sub);
   $('codexBtn').disabled = $('quotaPick').disabled || !$('codexLink').value.trim();
   $('sub2ExportBtn').disabled = !!(blocksStart || q.active || !selected.size || !vaultReady);
@@ -751,16 +859,23 @@ function controls() {
   for (const b of all('[data-picked]')) b.disabled = $('quotaPick').disabled;
   for (const b of all('[data-remove]')) b.disabled = !!busy;
   for (const b of all('input[name="sub2Mode"]')) b.disabled = !!sub;
-  text('singleHint', blocked || queueBlock || (!hasLogin ? '填写邮箱和密码。修改成功后会退出其他会话。' : !canStart ? '填写当前密钥，或先保存 2FA 网站地址。' : '将替换当前验证器并退出其他会话。'));
+  text('singleHint', blocked || queueBlock || (!hasLogin ? (twofaEngine === 'protocol' ? '纯协议模式必填邮箱、密码和当前 2FA 密钥。' : '填写邮箱和密码。修改成功后会退出其他会话。') : !canStart ? (twofaEngine === 'protocol' ? '纯协议模式必填邮箱、密码和当前 2FA 密钥。' : '填写当前密钥，或先保存 2FA 网站地址。') : (twofaEngine === 'protocol' ? '纯协议高速更换 2FA 并退出其他会话；如遇 Cloudflare 可一键切回「无痕 Chrome」。' : '将替换当前验证器并退出其他会话。')));
   text('siteHint', savedUrl ? '留空将使用已保存的 2FA 网站。' : '无密钥时请先配置取码网站。');
-  text('queueHint', q.running ? (q.stopRequested ? '停止补位中，已开始的任务会继续。' : '待回传和出错的账号仍占用槽位。成功回传后自动补位。') : blocked || (q.active ? '已停止补位。清理记录前需释放占用的槽位。' : q.pending ? `最多并发 ${q.limit} 个槽位，成功回传后自动补位。` : q.waiting ? '有账号在等待回传。' : '添加待执行账号后即可开始。'));
+  text('queueHint', q.running ? (q.stopRequested ? '停止补位中，已开始的任务会继续。' : (q.engine === 'protocol' ? '纯协议并发执行中，完成后直接写入仓库并释放槽位。' : '待回传和出错的账号仍占用槽位。成功回传后自动补位。')) : blocked || (q.active ? '已停止补位。清理记录前需释放占用的槽位。' : q.pending ? (twofaEngine === 'protocol' ? `纯协议最多并发 ${(s.limits && s.limits.protocolSlots) || 5} 个槽位，无需打开浏览器，改完直接写入仓库。` : `最多并发 ${q.limit} 个槽位，成功回传后自动补位。`) : q.waiting ? '有账号在等待回传。' : '添加待执行账号后即可开始。'));
   text('codexHint', s.codexBusy ? '回传中，请稍候' : blocked || (!hasPickable() ? '仓库里需要有带密码和 2FA 密钥的账号。' : '仅提交来自可信客户端的链接。'));
   text('exportHint', blocked || queueBlock || (!selected.size ? '请先在仓库选择账号' : !(s.limits && s.limits.exportSlots) ? '' : ('并发 ' + s.limits.exportSlots + ' · 方式 ' + (document.querySelector('input[name="sub2Mode"]:checked') || {}).value)));
-  if ($('queueSlotsInfo')) text('queueSlotsInfo', '并发槽位上限：' + q.limit + '（设置里可改）· 每个账号改完 2FA 后浏览器保留 ' + ((s.limits && s.limits.keepAliveMinutes) || 30) + ' 分钟倒计时，到点自动关闭并补位');
+  const tfaEngTag = twofaEngine === 'protocol' ? '纯协议' : 'Chrome';
+  if ($('queueSlotsInfo')) text('queueSlotsInfo', twofaEngine === 'protocol'
+    ? `纯协议并发上限：${(s.limits && s.limits.protocolSlots) || 5}（设置里可改）· 无需打开 Chrome，速度快`
+    : `Chrome 并发槽位上限：${(s.limits && s.limits.queueSlots) || 5}（设置里可改）· 改完保留 ${(s.limits && s.limits.keepAliveMinutes) || 30} 分钟供回传/导出`);
   const eq = $('exportQuotaInfo'); if (eq) text('exportQuotaInfo', '并发上限（设置里可改）：' + ((s.limits && s.limits.exportSlots) || 5) + ' 个账号同时导出');
-  text('startBtn', command === '/api/start' ? '提交中…' : '开始修改 2FA');
+  text('startBtn', command === '/api/start' ? '提交中…' : `开始修改 2FA（${tfaEngTag}）`);
+  text('queueStartBtn', twofaEngine === 'protocol' ? '开始执行（纯协议）' : '开始执行（Chrome）');
+  text('rbBatchStartBtn', rbEngine === 'protocol' ? '开始批量换绑（纯协议）' : '开始批量换绑（Chrome）');
+  text('cancelBtn', hasBrowser ? '取消并关闭浏览器' : '取消当前任务');
   text('codexBtn', s.codexBusy || command === '/api/codex' ? '回传中…' : '提交回传');
   text('sub2ExportBtn', sub ? '导出中…' : '开始导出');
+  for (const id of ['setProtoProxy','setProtoPython','setProtoProxyPool','setProtoSlots','setProtoTimeout']) if ($(id)) $(id).disabled = !siteReady || savingSite;
 }
 function renderHeader() {
   const s = state, q = s.queue;
@@ -775,22 +890,33 @@ function renderHeader() {
   else if (q.active && s.phase === 'idle') status = '保留槽位';
   text('status',status);
   $('status').className = !online || s.phase === 'error' ? 'bad' : busy ? 'busy' : (q.active || rbQ.active || s.phase === 'rebind_code') ? 'warn' : 'ok';
-  text('slotCount',`${online ? (q.active + rbQ.active) : '—'} / ${rbQ.running ? rbQ.concurrency : q.limit}`);
-  const queueMode = q.running || q.active || view === 'queue' && !s.codexBusy && s.phase !== 'phase1' && s.phase !== 'rebind_running' && s.phase !== 'rebind_code';
+  text('slotCount',`${online ? (q.active + rbQ.active) : '—'} / ${rbQ.running ? rbQ.concurrency : q.running ? q.limit : (twofaEngine === 'protocol' ? ((s.limits && s.limits.protocolSlots) || 5) : q.limit)}`);
+  const queueMode = q.running || q.active || (view === 'twofa' && twofaSubMode === 'batch' && !s.codexBusy && s.phase !== 'phase1' && s.phase !== 'rebind_running' && s.phase !== 'rebind_code');
   const callbackReady = !!s.codexCallback && s.steps.codex === 'done' && !s.codexBusy;
-  let title = '填写账号信息', hint = '改完 2FA 后可保留浏览器 30 分钟（倒计时自动关闭），期间可做 Codex 回传或 sub2api 导出。';
+  let title = twofaEngine === 'protocol' ? '填写账号信息（纯协议）' : '填写账号信息';
+  let hint = twofaEngine === 'protocol'
+    ? '纯协议高速修改 2FA 并退出其他会话，无需打开浏览器；如遇 Cloudflare 可切回「无痕 Chrome」。'
+    : '改完 2FA 后可保留浏览器 30 分钟（倒计时自动关闭），期间可做 Codex 回传或 sub2api 导出。';
   if (queueMode) {
-    title = q.running ? (q.stopRequested ? '正在停止补位' : '队列运行中') : q.active ? '已停止补位' : '批量队列';
-    hint = `等待 ${q.pending} · 修改中 ${q.inProgress} · 待回传/导出 ${q.waiting} · 已回传/导出 ${q.consumed} · 失败 ${q.failed}`;
-    if (!q.total) hint = `每行粘贴一个账号，最多并发 ${q.limit} 个槽位。`;
+    const qEng = q.engine === 'protocol' ? '纯协议' : 'Chrome';
+    title = q.running ? (q.stopRequested ? `正在停止补位（${qEng}）` : `队列运行中（${qEng}）`) : q.active ? '已停止补位' : '批量队列';
+    const donePart = (q.done || q.engine === 'protocol') ? `已完成 ${q.done || 0} · ` : '';
+    hint = `等待 ${q.pending} · 修改中 ${q.inProgress} · ${donePart}待回传/导出 ${q.waiting} · 已回传/导出 ${(q.consumed || 0) + (q.returned || 0)} · 失败 ${q.failed}`;
+    if (!q.total) hint = twofaEngine === 'protocol'
+      ? `每行粘贴一个账号（必填 2FA 密钥），纯协议最多并发 ${(s.limits && s.limits.protocolSlots) || 5} 个槽位。`
+      : `每行粘贴一个账号，最多并发 ${q.limit} 个槽位。`;
   } else if (s.phase === 'phase1') {
-    title = '正在修改 2FA'; hint = s.email;
+    title = s.engine === 'protocol' ? '正在修改 2FA（纯协议）' : '正在修改 2FA'; hint = s.email;
+  } else if (s.phase === 'done') {
+    title = s.engine === 'protocol' ? '2FA 修改完成（纯协议）' : '任务完成'; hint = (s.email || '') + ' · 新密钥已写入仓库';
   } else if (s.phase === 'rebind_running') {
-    title = '正在换绑邮箱'; hint = (s.rebind && s.rebind.message) || s.email;
+    title = s.engine === 'protocol' ? '正在换绑邮箱（纯协议）' : '正在换绑邮箱'; hint = (s.rebind && s.rebind.message) || s.email;
   } else if (s.phase === 'rebind_code') {
-    title = '等待输入新邮箱验证码'; hint = ((s.rebind && s.rebind.oldEmail) || s.email) + ' → ' + ((s.rebind && s.rebind.newEmail) || '') + ' · ' + fmtLeft(s.deadline) + ' 后超时关闭';
+    title = s.engine === 'protocol' ? '等待输入新邮箱验证码（纯协议）' : '等待输入新邮箱验证码';
+    hint = ((s.rebind && s.rebind.oldEmail) || s.email) + ' → ' + ((s.rebind && s.rebind.newEmail) || '') + (s.deadline ? (' · ' + fmtLeft(s.deadline) + ' 后超时关闭') : '');
   } else if (s.phase === 'rebind_done') {
-    title = '邮箱换绑完成'; hint = ((s.rebind && s.rebind.newEmail) || s.email) + ' · ' + fmtLeft(s.deadline) + ' 后自动关闭浏览器';
+    title = '邮箱换绑完成';
+    hint = ((s.rebind && s.rebind.newEmail) || s.email) + (s.engine === 'protocol' || !s.browserOpen ? ' · 已更新本机仓库与换绑历史' : (' · ' + fmtLeft(s.deadline) + ' 后自动关闭浏览器'));
   } else if (s.phase === 'ready') {
     title = '2FA 已修改，浏览器保留中'; hint = s.email + ' · ' + fmtLeft(s.deadline) + ' 后自动关闭浏览器';
   } else if (s.phase === 'expired') {
@@ -799,14 +925,17 @@ function renderHeader() {
     title = '任务已取消'; hint = '已保存的 2FA 新密钥或换绑记录不受影响。';
   } else if (s.phase === 'error') {
     title = '任务出错'; hint = s.browserOpen ? '可放大浏览器检查现场。' : '请检查运行日志。';
-  } else if (view === 'rebind') { title = '换绑邮箱（无痕 Chrome）'; hint = '输入旧号与新邮箱，登录后填写新邮箱验证码即可完成换绑。'; }
+  } else if (view === 'rebind') {
+    title = rbEngine === 'protocol' ? '换绑邮箱（纯协议）' : '换绑邮箱（无痕 Chrome）';
+    hint = rbEngine === 'protocol' ? '纯协议高速执行，支持自动接码或手动验证码；如遇 Cloudflare 可切回「无痕 Chrome」。' : '输入旧号与新邮箱，登录后填写新邮箱验证码即可完成换绑。';
+  }
   else if (view === 'codex') { title = '选择额度并粘贴链接'; hint = '回调链接将在提交后显示。'; }
   if (s.codexBusy) { title = '正在处理 Codex 链接'; hint = s.codexAccount; }
   else if (callbackReady && !queueMode) { title = '回传完成'; hint = s.codexAccount; }
   text('phaseText', title); text('phaseHint', hint);
   $('nextBtn').hidden = view === 'codex' || s.codexBusy || !(callbackReady || s.phase === 'ready' || q.waiting);
   text('nextBtn',callbackReady ? '查看回调链接' : '去回传');
-  $('steps').hidden = queueMode || view !== 'single';
+  $('steps').hidden = queueMode || view !== 'twofa' || twofaSubMode !== 'single';
   const stepText = {pending:'未开始',active:'进行中',done:'已完成',failed:'失败'};
   const stepHtml = Object.keys(stepLabels).map((key,i) => {
     const st = Object.hasOwn(stepText, s.steps[key]) ? s.steps[key] : 'pending';
@@ -845,15 +974,15 @@ function renderState(s) {
     renderQuota();
     if (vaultReady) renderVault();
   }
-  if (s.newSecret !== previous.newSecret || s.queue.waiting !== previous.queue.waiting) loadVault();
+  if (s.newSecret !== previous.newSecret || s.queue.waiting !== previous.queue.waiting || (s.queue.done || 0) !== (previous.queue.done || 0)) loadVault();
   const prevRbStage = (previous.rebind && previous.rebind.stage) || 'idle';
   const nextRbStage = (s.rebind && s.rebind.stage) || 'idle';
   if (nextRbStage !== prevRbStage && nextRbStage === 'done') loadVault();
-  if (firstState && view === 'single' && (s.phase === 'rebind_running' || s.phase === 'rebind_code')) navigate('rebind',false);
+  if (firstState && view === 'twofa' && (s.phase === 'rebind_running' || s.phase === 'rebind_code')) navigate('rebind',false);
   const prevRbDone = ((previous.rebindBatch && previous.rebindBatch.done) || 0);
   const nextRbDone = ((s.rebindBatch && s.rebindBatch.done) || 0);
   if (nextRbDone > prevRbDone) loadVault();
-  if (firstState && view === 'single' && s.rebindBatch && s.rebindBatch.running) { setRebindSubMode('batch'); navigate('rebind', false); }
+  if (firstState && view === 'twofa' && s.rebindBatch && s.rebindBatch.running) { setRebindSubMode('batch'); navigate('rebind', false); }
   renderRebind();
   renderRebindBatch();
   if (s.sub2ExportBusy !== previous.sub2ExportBusy) {
@@ -863,7 +992,7 @@ function renderState(s) {
     if (view === 'export') loadVault();
   }
   if (s.limits && JSON.stringify(s.limits) !== JSON.stringify((previous || {}).limits)) renderQuota();
-  if (firstState && view === 'single' && (s.queue.running || s.queue.active || s.codexBusy)) navigate(s.codexBusy ? 'codex' : 'queue',false);
+  if (firstState && view === 'twofa' && (s.queue.running || s.queue.active || s.codexBusy)) navigate(s.codexBusy ? 'codex' : 'queue',false);
   firstState = false;
   $('notice').hidden = !s.error;
   text('notice', s.error ? s.error : '');
@@ -945,10 +1074,12 @@ $('previewBtn').onclick = async () => {
   finally { checkingSecret = false; controls(); }
 };
 $('startBtn').onclick = () => {
-  const body = {email:$('email').value.trim(),password:$('password').value,oldSecret:$('oldSecret').value.trim(),newSecret:''};
+  const body = {email:$('email').value.trim(),password:$('password').value,oldSecret:$('oldSecret').value.trim(),newSecret:'',engine:twofaEngine};
   if (!body.email || !body.password) return toast('请填写账号和密码。',true);
-  if (!confirm(`确认修改 ${body.email} 的 2FA 并退出其他会话？` + (state.browserOpen ? '\n将先关闭当前保留的浏览器。' : ''))) return;
-  act('/api/start',body,() => toast('已提交任务'));
+  if (twofaEngine === 'protocol' && !body.oldSecret) return toast('纯协议模式必须填写当前 2FA 密钥。',true);
+  const engName = twofaEngine === 'protocol' ? '纯协议' : '无痕 Chrome';
+  if (!confirm(`确认使用「${engName}」修改 ${body.email} 的 2FA 并退出其他会话？` + (state.browserOpen ? '\n将先关闭当前保留的浏览器。' : ''))) return;
+  act('/api/start',body,() => toast(`已提交任务（${engName}）`));
 };
 $('cancelBtn').onclick = () => {
   if (confirm('取消当前任务并关闭所有浏览器槽位？已保存的回传额度会保留。')) act('/api/cancel',{},() => toast('已提交取消请求'));
@@ -1070,15 +1201,18 @@ $('rebindBeginBtn').onclick = () => {
     newMailClientId: $('rebindMailClientId').value.trim(),
     newMailRefreshToken: $('rebindMailRefreshToken').value.trim(),
     alsoChange2fa: !!$('rebindAlso2fa').checked,
+    engine: rbEngine,
   };
   if (!body.email || !body.password || !body.newEmail) return toast('请填写旧邮箱、密码和新邮箱。', true);
+  if (rbEngine === 'protocol' && !body.oldSecret) return toast('纯协议模式必须填写当前 2FA 密钥。', true);
   if (body.email.toLowerCase() === body.newEmail.toLowerCase()) return toast('新邮箱不能与旧邮箱相同。', true);
   const auto = !!(body.newMailClientId && body.newMailRefreshToken.length >= 20);
+  const engName = rbEngine === 'protocol' ? '纯协议' : '无痕 Chrome';
   const tip = (auto ? '\n将自动拉取新邮箱验证码并提交完成换绑。' : '\n发码后请在本页手动填写验证码。') +
     (body.alsoChange2fa ? '\n换绑成功后还会紧接着更换 2FA 并退出其他会话。' : '');
-  if (!confirm(`确认将 ${body.email} 换绑到 ${body.newEmail}？${tip}` + (state.browserOpen ? '\n将先关闭当前保留的浏览器。' : ''))) return;
+  if (!confirm(`确认使用「${engName}」将 ${body.email} 换绑到 ${body.newEmail}？${tip}` + (state.browserOpen ? '\n将先关闭当前保留的浏览器。' : ''))) return;
   $('rebindCodeInput').value = '';
-  act('/api/rebind/begin', body, () => toast(auto ? '已启动全自动换绑（登录→发码→自动接码）' : '已启动无痕 Chrome 登录并准备发送验证码'));
+  act('/api/rebind/begin', body, () => toast(auto ? `已启动全自动换绑（${engName} · 登录→发码→自动接码）` : `已启动${engName}登录并准备发送验证码`));
 };
 $('rebindAutoPullBtn').onclick = () => {
   const body = {
@@ -1150,10 +1284,11 @@ $('rbBatchStartBtn').onclick = () => {
   const rbQ = state.rebindBatch || emptyRebindBatch;
   const concurrency = Number($('rbBatchConcurrency').value) || 2;
   const alsoChange2fa = !!$('rbBatchAlso2fa').checked;
-  const msg = `将并发 ${concurrency} 路启动批量换绑邮箱（共 ${rbQ.pending} 对待执行）` +
+  const engName = rbEngine === 'protocol' ? '纯协议' : '无痕 Chrome';
+  const msg = `将使用「${engName}」并发 ${concurrency} 路启动批量换绑邮箱（共 ${rbQ.pending} 对待执行）` +
     (alsoChange2fa ? '\n且每对换绑完成后紧接着更换 2FA 并退出其他会话。' : '') + '\n确认开始？';
   if (!confirm(msg)) return;
-  act('/api/rebind/batch/start', { concurrency, alsoChange2fa }, () => toast('已启动批量换绑邮箱队列'));
+  act('/api/rebind/batch/start', { concurrency, alsoChange2fa, engine: rbEngine }, () => toast(`已启动批量换绑邮箱队列（${engName}）`));
 };
 $('rbBatchStopBtn').onclick = () => act('/api/rebind/batch/stop', {}, () => toast('已请求停止补位，已开始的将继续完成。'));
 $('rbBatchClearDoneBtn').onclick = () => { if (confirm('清除已成功和失败的批量换绑记录？')) act('/api/rebind/batch/clear', { mode: 'done' }); };
@@ -1203,16 +1338,16 @@ function renderQueue(q) {
   const sig = JSON.stringify(q);
   if (queueSignature === sig) return;
   queueSignature = sig;
-  const finished = (q.consumed || 0) + (q.returned || 0) + (q.failed || 0) + (q.expired || 0), pct = q.total ? Math.round(finished * 100 / q.total) : 0;
+  const finished = (q.consumed || 0) + (q.returned || 0) + (q.done || 0) + (q.failed || 0) + (q.expired || 0), pct = q.total ? Math.round(finished * 100 / q.total) : 0;
   text('queueProgress',`已结束 ${finished} / ${q.total}`);
   text('queuePercent',pct + '%');
   $('queueBar').setAttribute('aria-valuenow',pct);
   $('queueBarFill').style.width = pct + '%';
-  text('queueSummary',`等待 ${q.pending}　修改中 ${q.inProgress}　待回传 ${q.waiting}　已回传/导出 ${(q.consumed || 0) + (q.returned || 0)}　失败 ${q.failed}　已过期 ${q.expired || 0}　槽位 ${q.active}/${q.limit}`);
-  const colors = {pending:'',running:'busy',waiting:'warn',exporting:'busy',codex:'busy',returned:'ok',consumed:'ok',failed:'bad',expired:''};
+  text('queueSummary',`等待 ${q.pending}　修改中 ${q.inProgress}　已完成 ${q.done || 0}　待回传 ${q.waiting}　已回传/导出 ${(q.consumed || 0) + (q.returned || 0)}　失败 ${q.failed}　已过期 ${q.expired || 0}　槽位 ${q.active}/${q.limit}`);
+  const colors = {pending:'',running:'busy',waiting:'warn',exporting:'busy',codex:'busy',returned:'ok',consumed:'ok',done:'ok',failed:'bad',expired:''};
   $('queueList').innerHTML = q.items.map((it,index) => {
     const worker = q.workers.find(w => w.itemId === it.id);
-    const meta = [worker ? '槽位 ' + worker.slot : '', it.status === 'running' ? stepLabels[it.step] : '', (it.status === 'waiting' && worker && worker.deadline) ? ('保留倒计时 ' + fmtLeft(worker.deadline)) : ''].filter(Boolean).join(' · ');
+    const meta = [it.via === 'protocol' ? '纯协议' : '', worker ? '槽位 ' + worker.slot : '', it.status === 'running' ? stepLabels[it.step] : '', (it.status === 'waiting' && worker && worker.deadline) ? ('保留倒计时 ' + fmtLeft(worker.deadline)) : ''].filter(Boolean).join(' · ');
     return `<div class="item"><span class="tag ${colors[it.status] || ''}">${esc(itemLabels[it.status] || it.status)}</span>
       <div class="grow"><strong>${esc(it.email)}</strong><div class="note">${esc(meta)}</div>${it.error ? `<div class="note error">${esc(it.error)}</div>` : ''}
       ${it.newSecret ? `<details><summary>查看新密钥</summary><code>${esc(it.newSecret)}</code></details>` : ''}</div>
@@ -1235,7 +1370,8 @@ $('queueAddBtn').onclick = () => {
   });
 };
 $('queueStartBtn').onclick = () => {
-  if (confirm(`将为 ${state.queue.pending} 个待执行账号修改 2FA 并退出其他会话。确认开始？` + (state.browserOpen && !state.queue.active ? '\n将关闭单账号浏览器。' : ''))) act('/api/queue/start');
+  const engName = twofaEngine === 'protocol' ? '纯协议' : '无痕 Chrome';
+  if (confirm(`将使用「${engName}」为 ${state.queue.pending} 个待执行账号修改 2FA 并退出其他会话。确认开始？` + (state.browserOpen && !state.queue.active ? '\n将关闭单账号浏览器。' : ''))) act('/api/queue/start', { engine: twofaEngine });
 };
 $('queueStopBtn').onclick = () => act('/api/queue/stop',{},() => toast('已请求停止补位，已开始的账号将继续执行。'));
 $('queueClearBtn').onclick = () => { if (confirm('清空全部队列记录？账号仓库和额度不受影响。')) act('/api/queue/clear',{mode:'all'}); };
@@ -1318,8 +1454,8 @@ function clearFrame() {
   frameUrl = '';
 }
 function allActiveWorkers() {
-  const w2 = (state.queue && state.queue.workers) || [];
-  const wr = (state.rebindBatch && state.rebindBatch.workers) || [];
+  const w2 = ((state.queue && state.queue.workers) || []).filter(w => (w.engine || 'chrome') !== 'protocol');
+  const wr = ((state.rebindBatch && state.rebindBatch.workers) || []).filter(w => (w.engine || 'chrome') !== 'protocol');
   return [
     ...w2.map(w => ({ slot: String(w.slot), label: `槽位 ${w.slot} · ${workerLabels[w.status] || w.status}`, email: w.email, itemId: w.itemId, url: w.url || '' })),
     ...wr.map(w => ({ slot: String(w.slot), label: `换绑 ${w.slot} · ${w.stage || '运行中'}`, email: w.email, itemId: w.itemId, url: w.url || '' })),
@@ -1348,11 +1484,16 @@ function updateBrowserView() {
   $('browserExpandBtn').disabled = !open;
   $('browserChrome').hidden = !open;
   updateBrowserUrl();
-  if (key === frameKey) return;
+  const protoMode = (view === 'twofa' && twofaEngine === 'protocol') || (view === 'rebind' && rbEngine === 'protocol');
+  const idleHint = protoMode ? '当前为纯协议模式，无需打开 Chrome 浏览器（如遇 Cloudflare 可切回「无痕 Chrome」）' : '浏览器尚未打开';
+  if (key === frameKey) {
+    if (!open) text('frameHint', idleHint);
+    return;
+  }
   clearFrame(); frameKey = key;
   updateBrowserMeta();
   if (!open && expanded()) setBrowserExpanded(false);
-  text('frameHint',open ? '等待浏览器画面…' : '浏览器尚未打开');
+  text('frameHint',open ? '等待浏览器画面…' : idleHint);
   if (open) frameTimer = setTimeout(() => refreshBrowserFrame(frameGen,browserSelectedSlot),10);
 }
 async function refreshBrowserFrame(gen,slot) {
@@ -1500,7 +1641,7 @@ function renderVault() {
       <td>${a.secret || a.otpauth ? `<button class="text" data-vault="detail" title="查看密钥和 otpauth 链接">${a.secret ? '有密钥' : '仅链接'} · 查看</button>` : '<span class="tag warn">无密钥</span>'}</td>
       <td>${m.changed ? `<span class="tag ok" title="${m.changedAt ? '修改于 '+stamp(m.changedAt,true) : '已有回传记录'}">已改 2FA</span>` : '<span class="note">无修改记录</span>'}</td>
       <td>${quota}</td><td><time>${date[0]}</time><time>${date[1] || ''}</time></td>
-      <td><button class="text" data-vault="fill">填入表单</button><button class="text quiet" data-vault="rebind" title="跳转到换绑邮箱">换绑</button><button class="text quiet" data-vault="export" title="导出 sub2api">导出</button><button class="text danger" data-vault="delete">删除</button></td></tr>`;
+      <td><button class="text" data-vault="fill">改 2FA</button><button class="text quiet" data-vault="rebind" title="跳转到换绑邮箱">换绑邮箱</button><button class="text quiet" data-vault="export" title="导出 sub2api">导出</button><button class="text danger" data-vault="delete">删除</button></td></tr>`;
   }).join('');
   renderSelection();
 }
@@ -1724,11 +1865,17 @@ $('exportLayout').addEventListener('click',async e => {
 });
 // 设置与本机诊断。截图只在用户明确确认后生成。
 const siteFields = ['twofaSiteUrl','siteEmail','sitePassword'];
+const protoFields = ['setProtoProxy','setProtoPython','setProtoProxyPool','setProtoSlots','setProtoTimeout'];
 function setSite(data) {
   for (const id of siteFields) $(id).value = data[id] || '';
   if ($('setQueueSlots') && data.queueSlots !== undefined) $('setQueueSlots').value = data.queueSlots;
   if ($('setExportSlots') && data.exportSlots !== undefined) $('setExportSlots').value = data.exportSlots;
   if ($('setKeepAlive') && data.keepAliveMinutes !== undefined) $('setKeepAlive').value = data.keepAliveMinutes;
+  if ($('setProtoProxy')) $('setProtoProxy').value = data.protocolProxy ?? 'auto';
+  if ($('setProtoPython')) $('setProtoPython').value = data.protocolPython || '';
+  if ($('setProtoProxyPool')) $('setProtoProxyPool').value = data.protocolProxyPool || '';
+  if ($('setProtoSlots') && data.protocolSlots !== undefined) $('setProtoSlots').value = data.protocolSlots;
+  if ($('setProtoTimeout') && data.protocolTimeoutSec !== undefined) $('setProtoTimeout').value = data.protocolTimeoutSec;
   savedUrl = data.twofaSiteUrl || ''; siteReady = true;
 }
 async function settings(save = false) {
@@ -1736,15 +1883,19 @@ async function settings(save = false) {
   siteFields.forEach(id => $(id).disabled = true);
   const num = (id, d) => { const v = parseInt(($(id) || {}).value, 10); return Number.isFinite(v) ? v : d; };
   const body = save ? {twofaSiteUrl:$('twofaSiteUrl').value.trim(),siteEmail:$('siteEmail').value.trim(),sitePassword:$('sitePassword').value,
-    queueSlots:num('setQueueSlots',5), exportSlots:num('setExportSlots',5), keepAliveMinutes:num('setKeepAlive',30)} : undefined;
+    queueSlots:num('setQueueSlots',5), exportSlots:num('setExportSlots',5), keepAliveMinutes:num('setKeepAlive',30),
+    protocolProxy:$('setProtoProxy').value.trim() || 'auto', protocolPython:$('setProtoPython').value.trim(),
+    protocolProxyPool:$('setProtoProxyPool').value, protocolSlots:num('setProtoSlots',5), protocolTimeoutSec:num('setProtoTimeout',40)} : undefined;
   try {
     const result = await request('/api/settings',body);
     setSite(save ? result.settings : result);
     message('siteMsg',save ? '设置已保存' : '已读取本机配置');
+    if (save) refreshProtoStatus();
   } catch (e) { message('siteMsg',(save ? '保存失败，' : '读取失败，') + e.message,true); }
   finally { savingSite = false; siteFields.forEach(id => $(id).disabled = !siteReady); controls(); }
 }
-siteFields.concat(['setQueueSlots','setExportSlots','setKeepAlive']).forEach(id => $(id).oninput = () => message('siteMsg','有未保存的更改'));
+siteFields.concat(['setQueueSlots','setExportSlots','setKeepAlive'], protoFields).forEach(id => { if ($(id)) $(id).oninput = () => message('siteMsg','有未保存的更改'); });
+if ($('protoCheckBtn')) $('protoCheckBtn').onclick = () => refreshProtoStatus();
 $('siteSaveBtn').onclick = () => settings(true);
 $('siteReload').onclick = () => settings();
 $('followLogs').onchange = () => { if ($('followLogs').checked) $('log').scrollTop = $('log').scrollHeight; };
@@ -1766,7 +1917,9 @@ document.addEventListener('visibilitychange',() => {
   updateBrowserView();
 });
 controls();
+rebuildRbConcurrencyOptions();
 settings();
+refreshProtoStatus();
 loadVault();
 setInterval(() => { if (!document.hidden && !deleting && (view === 'vault' || view === 'export')) loadVault(); },3000);
 poll();

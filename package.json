@@ -1,8 +1,8 @@
 {
   "name": "chatgpt-2fa-rebind-manager",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
-  "description": "本地 ChatGPT 账号 2FA 轮换 / 无痕 Chrome 单号与批量换绑邮箱（手动或自动接码）/ 退出其他会话 / Codex 回传 / sub2api 授权导出",
+  "description": "本地 ChatGPT 账号 2FA 轮换与换绑邮箱工具（无痕 Chrome / 纯协议双引擎 · 单号与批量自动接码 · Codex 回传 · sub2api 导出）",
   "main": "server.js",
   "scripts": {
     "start": "node --use-env-proxy server.js",

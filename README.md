@@ -1,8 +1,8 @@
 # ChatGPT 2FA & Email Rebind Manager
 
-> 基于 [tswawa/chatgpt-2fa-session-manager](https://github.com/tswawa/chatgpt-2fa-session-manager)（MIT License）二次开发；邮箱换绑接口流程与 Outlook / Hotmail 自动接码逻辑参考自 [sky20161212/chatgpt-account-console](https://github.com/sky20161212/chatgpt-account-console)（MIT License）。完整版权与致谢见文末 [致谢与开源协议](#致谢与开源协议)。
+> 基于 [tswawa/chatgpt-2fa-session-manager](https://github.com/tswawa/chatgpt-2fa-session-manager)（MIT License）二次开发；纯协议引擎复用自 [maile456/gpt2fa](https://github.com/maile456/gpt2fa)（MIT License，随仓保留 `protocol/gpt2fa/LICENSE`）；邮箱换绑接口流程与 Outlook / Hotmail 自动接码逻辑参考自 [sky20161212/chatgpt-account-console](https://github.com/sky20161212/chatgpt-account-console)（MIT License）。完整版权与致谢见文末 [致谢与开源协议](#致谢与开源协议)。
 
-Windows 本地工具。给一个 ChatGPT 账号的邮箱、密码和当前 2FA 密钥，程序用系统 Chrome 的内存无痕会话登录，支持 **单账号/批量换绑邮箱（手动填码或 Outlook / Hotmail OAuth2 自动接码）**、**更换 TOTP 验证器**、**逐个退出其他会话**、**Codex 回传** 和 **sub2api 导出**。遇到 Cloudflare 人机验证时可直接在右侧内嵌画面中手动点击通过。
+Windows 本地工具。给一个 ChatGPT 账号的邮箱、密码和当前 2FA 密钥，支持 **无痕 Chrome / 纯协议（`curl_cffi`）双引擎**，覆盖 **单账号与批量换绑邮箱（手动填码或 Outlook / Hotmail OAuth2 自动接码）**、**单账号与批量更换 TOTP 验证器**、**逐个退出其他会话**、**Codex 回传** 和 **sub2api 导出**。使用无痕 Chrome 模式遇到 Cloudflare 人机验证时，可直接在右侧内嵌画面中手动点击通过。
 
 [![GitHub Stars](https://img.shields.io/github/stars/1111asas/chatgpt-2fa-rebind-manager?style=flat&logo=github)](https://github.com/1111asas/chatgpt-2fa-rebind-manager/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/1111asas/chatgpt-2fa-rebind-manager?style=flat&logo=github)](https://github.com/1111asas/chatgpt-2fa-rebind-manager/forks)
@@ -17,6 +17,22 @@ Windows 本地工具。给一个 ChatGPT 账号的邮箱、密码和当前 2FA �
 <sub>截图来自上游项目，账号、密钥和会员信息均为占位演示数据。</sub>
 
 ## 本版新增与修复
+
+### v1.2.0（纯协议双引擎 + 界面并列重构）
+
+- **纯协议引擎（`curl_cffi`）全模块接入**
+  - **修改 2FA（单账号 / 批量）** 与 **换绑邮箱（单账号 / 批量自动接码）** 均支持在 **「无痕 Chrome」** 与 **「纯协议」** 之间一键切换，无需启动浏览器即可高速执行（纯协议模式要求账号带当前 2FA 密钥；换绑成功后同样支持同会话顺带更换 2FA）；
+  - **代理与环境自适应**：`protocolProxy` 支持 `auto`（自动读取 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 或 Windows 系统代理，**不写死任何端口**）、`direct`、自定义单代理，以及多行代理池按轮询分配；并发上限支持 **1–20**；
+  - 自动探测本地 `.venv`、相邻 `chatgpt-account-console\.venv` 或全局 `python`（亦可在「设置」页手动指定），顶部徽章实时显示 `curl_cffi` 就绪状态。
+- **界面并列导航重构**
+  - 顶部主导航整合为 7 个对称并列模块：`修改 2FA`、`换绑邮箱`、`账号仓库`、`Codex 回传`、`sub2api 导出`、`运行日志`、`设置`；
+  - `修改 2FA` 与 `换绑邮箱` 内部统一采用 `单账号 / 批量队列` + `无痕 Chrome / 纯协议` 对称工具栏。
+- **纯协议通用增强**
+  - 跨平台通用 IANA 时区解析（Windows 读取注册表 `TimeZoneKeyName` 映射 CLDR，POSIX 读取 `TZ`/`/etc/localtime`，兜底按 UTC 偏移表映射），消除中文 Windows 下时区乱码；
+  - 逐跳消费 NextAuth 回调（`allow_redirects=False`）：拿到 `session-token` Cookie 后立即跳过首页 HTML 重定向，直接读取 `/api/auth/session` JSON；
+  - 403 / WAF HTML 错误页剥离 `<style>`/`<script>` 提取可读正文，并结合 `cf-mitigated: challenge` 响应头给出明确拦截原因。
+
+### v1.1.0（无痕 Chrome 换绑邮箱 + OAuth 导出修复）
 
 相比上游 `tswawa/chatgpt-2fa-session-manager` v1.0.1，本仓库新增/修复：
 
@@ -107,7 +123,8 @@ Windows 本地工具。给一个 ChatGPT 账号的邮箱、密码和当前 2FA �
 
 ## 运行要求
 
-Windows 10/11 · Node.js 18+ · 本机已安装 Google Chrome。网络需要能访问 `chatgpt.com` 和 `auth.openai.com`。
+- 基础（无痕 Chrome 模式）：Windows 10/11 · Node.js 18+ · 本机已安装 Google Chrome。网络需要能访问 `chatgpt.com` 和 `auth.openai.com`。
+- 可选（纯协议模式）：Python 3.10+ · 安装 `pip install -r requirements.txt`（`curl_cffi>=0.15.0`）。若仅使用无痕 Chrome 模式，无需安装 Python。
 
 ## 安装
 
@@ -170,8 +187,12 @@ data/
 
 ```
 start.bat                   一键启动（npm install + node --use-env-proxy server.js）
-server.js                   本地 HTTP 服务和任务状态（含单号/批量换绑邮箱接口）
-public/index.html           界面（单页，含「换绑邮箱」与「批量换绑队列」）
+requirements.txt            纯协议引擎可选 Python 依赖（curl_cffi）
+server.js                   本地 HTTP 服务和任务状态（Chrome / 纯协议双引擎接口）
+public/index.html           界面（7 个并列模块，2FA / 换绑邮箱对称双引擎切换）
+lib/protocol.js             纯协议 worker 调用、Python 自动探测与动态代理/代理池解析
+protocol/worker.py          纯协议子进程入口（stdin JSON 传参，2FA / 换绑）
+protocol/gpt2fa/            复用的纯协议引擎（MIT License，含通用时区/回调/报错增强）
 lib/automation.js           登录、换绑邮箱、改 2FA、退出会话、Codex 回传、OAuth 导出
 lib/mail-otp.js             Outlook / Hotmail OAuth2 凭证解析与自动接码轮询
 lib/browser.js              无痕 Chrome 启动、窗口隐藏
@@ -194,5 +215,6 @@ docs/screenshots/           README 截图
 本项目采用 [MIT License](LICENSE) 开源，保留原项目完整提交历史与版权声明：
 
 - **上游基础项目**：[tswawa/chatgpt-2fa-session-manager](https://github.com/tswawa/chatgpt-2fa-session-manager) — MIT License, Copyright © 2026 tswawa。提供无痕 Chrome 登录、Windows 账户锁定防护、内嵌浏览器画面、TOTP 2FA 轮换、退出其他会话、账号仓库、Codex 回传与 sub2api 导出框架。
-- **邮箱换绑参考项目**：[sky20161212/chatgpt-account-console](https://github.com/sky20161212/chatgpt-account-console) — MIT License, Copyright © 2026 sky20161212。本项目 `change_email` 接口流程（`eligibility` → `begin` → `verify`）及 Outlook / Hotmail 自动取码逻辑（`mail.leadbee.cn` `imap`/`graph` 轮询）参考自其 `extras/gpt2fa/email_rebind.py`。
+- **纯协议引擎**：[maile456/gpt2fa](https://github.com/maile456/gpt2fa) — MIT License, Copyright © 2026 maile456（原始许可文件保留在 [protocol/gpt2fa/LICENSE](protocol/gpt2fa/LICENSE)）。提供 `curl_cffi` 纯协议登录、Sentinel 挑战、2FA 轮换与 `change_email` 换绑核心能力；本仓库在此基础上补充了通用跨平台时区解析、逐跳消费 OAuth 回调与 HTML 错误正文提取。
+- **邮箱换绑参考项目**：[sky20161212/chatgpt-account-console](https://github.com/sky20161212/chatgpt-account-console) — MIT License, Copyright © 2026 sky20161212。本项目 `change_email` 接口流程（`eligibility` → `begin` → `verify`）、错误码映射及 Outlook / Hotmail 自动取码逻辑（`mail.leadbee.cn` `imap`/`graph` 轮询）参考自该项目。
 - **本项目修改与新增**：MIT License, Copyright © 2026 1111asas。
