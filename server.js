@@ -303,14 +303,14 @@ function snapshot() {
     codexBusy: !!S.codexBusy,
     sub2ExportBusy: !!S.sub2ExportBusy,
     browserOpen: browserIsOpen(),
-    url: (() => { try { return S.page ? S.page.url() : ''; } catch { return ''; } })(),
+    url: (() => { try { const p = S.page || (S.ctl && S.ctl.page); return p ? p.url() : ''; } catch { return ''; } })(),
     queue: queueSummary(),
     codexAccount: S.codexAccount,
     deadline: S.deadline || 0,
     remainingMs: S.deadline ? Math.max(0, S.deadline - Date.now()) : 0,
     limits: limitsSnapshot(),
     export: exportSnapshot(),
-    rebind: { ...S.rebind, history: store.loadRebindHistory().slice(0, 20) },
+    rebind: { ...S.rebind, history: store.loadRebindHistory().slice(0, 200) },
     rebindBatch: rebindBatchSummary(),
     // 兼容旧字段（已不再作为门槛）：仅表示「已改 2FA / 曾经回传或导出」
     quota: {
@@ -822,15 +822,22 @@ async function handleQueueRemove(req, res) {
 // ---------------- 账号仓库 ----------------
 
 function vaultSnapshot() {
+  const rebindHist = store.loadRebindHistory();
   return {
-    accounts: store.list().map((a) => ({
-      email: a.email, password: a.password || '', secret: a.secret || '',
-      otpauth: a.otpauth || '', createdAt: a.createdAt || '', updatedAt: a.updatedAt || '',
-      twofaChangedAt: a.twofaChangedAt || '', quotaUsedAt: a.quotaUsedAt || '',
-      planType: a.planType || '', planExpiresAt: a.planExpiresAt || '', planUpdatedAt: a.planUpdatedAt || '',
-      exportedAt: (store.exportInfo(a.email) || {}).exportedAt || '',
-      exportedMode: (store.exportInfo(a.email) || {}).mode || '',
-    })),
+    accounts: store.list().map((a) => {
+      const emailHistory = store.buildEmailHistory(a, rebindHist);
+      return {
+        email: a.email, password: a.password || '', secret: a.secret || '',
+        otpauth: a.otpauth || '', createdAt: a.createdAt || '', updatedAt: a.updatedAt || '',
+        twofaChangedAt: a.twofaChangedAt || '', quotaUsedAt: a.quotaUsedAt || '',
+        planType: a.planType || '', planExpiresAt: a.planExpiresAt || '', planUpdatedAt: a.planUpdatedAt || '',
+        exportedAt: (store.exportInfo(a.email) || {}).exportedAt || '',
+        exportedMode: (store.exportInfo(a.email) || {}).mode || '',
+        previousEmail: a.previousEmail || (emailHistory[0] && emailHistory[0].oldEmail) || '',
+        emailReboundAt: a.emailReboundAt || (emailHistory[0] && emailHistory[0].at) || '',
+        emailHistory,
+      };
+    }),
   };
 }
 
@@ -1411,8 +1418,9 @@ function isValidEmail(v) {
 
 /** 校验通过后的统一收尾（无痕 Chrome 或纯协议）：迁移仓库、可选顺带改 2FA、写历史。 */
 async function completeRebindAfterVerify(oldEmail, newEmail, protoResult = null) {
+  const engine = S.rebind.engine || 'chrome';
   try {
-    store.renameEmail(oldEmail, newEmail, { password: S.creds.password, secret: S.creds.secret || undefined });
+    store.renameEmail(oldEmail, newEmail, { password: S.creds.password, secret: S.creds.secret || undefined, engine });
     pushLog('已更新本地仓库：' + oldEmail + ' → ' + newEmail);
   } catch (e) {
     pushLog('[warn] 更新本地仓库失败：' + e.message);
@@ -1481,7 +1489,7 @@ async function completeRebindAfterVerify(oldEmail, newEmail, protoResult = null)
 
   S._rebindMailCreds = null;
   try {
-    store.appendRebindHistory({ oldEmail, newEmail, changed2fa, newSecretPresent: !!newSecret });
+    store.appendRebindHistory({ oldEmail, newEmail, changed2fa, newSecretPresent: !!newSecret, engine });
   } catch {}
 
   return { ok: true, oldEmail, newEmail, changed2fa, newSecret, error: S.rebind.error || '' };
@@ -2025,7 +2033,7 @@ function startRebindBatchWorker(item, slot) {
         if (!verRes.ok) throw new Error(verRes.message || '纯协议验证码校验失败');
 
         try {
-          store.renameEmail(item.email, item.newEmail, { password: item.password, secret: item.secret || undefined });
+          store.renameEmail(item.email, item.newEmail, { password: item.password, secret: item.secret || undefined, engine: 'protocol' });
         } catch (e) {
           pushLog(`[换绑${slot}] [warn] 更新仓库失败：${e.message}`);
         }
@@ -2043,7 +2051,7 @@ function startRebindBatchWorker(item, slot) {
           item.warn = verRes.warn;
         }
         try {
-          store.appendRebindHistory({ oldEmail: item.email, newEmail: item.newEmail, changed2fa, newSecretPresent: !!newSecret });
+          store.appendRebindHistory({ oldEmail: item.email, newEmail: item.newEmail, changed2fa, newSecretPresent: !!newSecret, engine: 'protocol' });
         } catch {}
         item.status = 'done';
         item.stage = changed2fa ? '已完成（换邮+2FA）' : '已完成（纯协议）';
@@ -2086,7 +2094,7 @@ function startRebindBatchWorker(item, slot) {
 
       // 邮箱换绑一旦成功，立即落盘迁移仓库
       try {
-        store.renameEmail(item.email, item.newEmail, { password: item.password, secret: item.secret || undefined });
+        store.renameEmail(item.email, item.newEmail, { password: item.password, secret: item.secret || undefined, engine: 'chrome' });
       } catch (e) {
         pushLog(`[换绑${slot}] [warn] 更新仓库失败：${e.message}`);
       }
@@ -2109,7 +2117,7 @@ function startRebindBatchWorker(item, slot) {
       }
 
       try {
-        store.appendRebindHistory({ oldEmail: item.email, newEmail: item.newEmail, changed2fa, newSecretPresent: !!newSecret });
+        store.appendRebindHistory({ oldEmail: item.email, newEmail: item.newEmail, changed2fa, newSecretPresent: !!newSecret, engine: 'chrome' });
       } catch {}
 
       item.status = 'done';
@@ -2305,6 +2313,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && u.pathname === '/api/browser/key') return await handleBrowserInput(req, res, 'key');
     if (req.method === 'POST' && u.pathname === '/api/browser/nav') return await handleBrowserNav(req, res);
     if (req.method === 'POST' && u.pathname === '/api/start') return await handleStart(req, res);
+    if (req.method === 'GET' && u.pathname === '/api/rebind/history') {
+      const hist = store.loadRebindHistory();
+      return json(res, 200, { ok: true, total: hist.length, history: hist });
+    }
     if (req.method === 'POST' && u.pathname === '/api/rebind/begin') return await handleRebindBegin(req, res);
     if (req.method === 'POST' && u.pathname === '/api/rebind/resend') return await handleRebindResend(req, res);
     if (req.method === 'POST' && u.pathname === '/api/rebind/poll-mail') return await handleRebindPollMail(req, res);

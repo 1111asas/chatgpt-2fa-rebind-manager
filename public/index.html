@@ -412,10 +412,6 @@ dialog .head { overflow-wrap:anywhere }
         <div class="note" id="rebindResultNote">已更新本机 data/accounts.json、2fa-&lt;新邮箱&gt;.txt 与换绑历史。</div>
         <div class="note error" id="rebindResultWarn" hidden></div>
       </section>
-      <section class="panel" id="rebindHistoryCard">
-        <div class="head spread"><h2>最近换绑记录</h2><span class="note" id="rebindHistoryCount">0 条</span></div>
-        <div class="list" id="rebindHistoryList"><div class="empty">暂无换绑记录</div></div>
-      </section>
       </div>
       <div id="rbBatchWrap" class="stack" hidden>
         <section class="panel" id="rbBatchAddCard">
@@ -448,7 +444,7 @@ dialog .head { overflow-wrap:anywhere }
             </div>
           </div>
           <div class="pad stack compact">
-            <label class="mode"><input type="checkbox" id="rbBatchAlso2fa"><span>换绑成功后紧接着更换 2FA 并退出其他会话<br><small>复用同一无痕 Chrome；即使后续改 2FA 失败，已换绑的新邮箱也会保留。</small></span></label>
+            <label class="mode"><input type="checkbox" id="rbBatchAlso2fa"><span>换绑成功后紧接着更换 2FA 并退出其他会话<br><small>复用同一会话（无痕 Chrome 或纯协议）；即使后续改 2FA 失败，已换绑的新邮箱也会保留。</small></span></label>
             <div class="spread"><strong id="rbBatchProgress">0 / 0</strong><span class="note" id="rbBatchPercent">0%</span></div>
             <div id="rbBatchBar" class="qbar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="rbBatchBarFill"></i></div>
             <div class="note" id="rbBatchSummary"></div>
@@ -463,6 +459,11 @@ dialog .head { overflow-wrap:anywhere }
           </div>
         </section>
       </div>
+      <section class="panel" id="rebindHistoryCard">
+        <div class="head spread"><h2>换绑邮箱记录</h2><div class="actions"><span class="note" id="rebindHistoryCount">0 条</span><button class="small" id="rebindHistoryCopyBtn" type="button">复制记录</button></div></div>
+        <div class="tools"><input id="rebindHistorySearch" type="search" placeholder="搜索旧邮箱或新邮箱" aria-label="搜索换绑记录" autocomplete="off" spellcheck="false"></div>
+        <div class="list" id="rebindHistoryList"><div class="empty">暂无换绑记录</div></div>
+      </section>
     </div>
     <div class="stack" data-page="codex" hidden>
       <section id="codexCard" class="panel">
@@ -517,11 +518,12 @@ dialog .head { overflow-wrap:anywhere }
       <div class="actions"><button id="vaultRefreshBtn">刷新</button><button class="primary" data-view="single" title="在单账号表单中选择仅存入仓库">添加账号</button></div>
     </div>
     <div class="tools">
-      <input id="vaultSearch" type="search" placeholder="搜索邮箱" aria-label="搜索邮箱" autocomplete="off" spellcheck="false">
+      <input id="vaultSearch" type="search" placeholder="搜索当前邮箱或曾用邮箱" aria-label="搜索当前邮箱或曾用邮箱" autocomplete="off" spellcheck="false">
       <select id="vaultPassword" aria-label="按密码筛选"><option value="">全部密码</option><option value="yes">有密码</option><option value="no">无密码</option></select>
       <select id="vaultMfa" aria-label="按密钥筛选"><option value="">全部 2FA</option><option value="yes">有密钥</option><option value="no">无密钥</option></select>
       <select id="vaultChange" aria-label="按修改记录筛选"><option value="">全部修改记录</option><option value="yes">已改 2FA</option><option value="no">无修改记录</option></select>
       <select id="vaultQuota" aria-label="按导出/回传状态筛选"><option value="">全部状态</option><option value="ready">已改 2FA</option><option value="used">已导出/回传</option><option value="none">未改</option></select>
+      <select id="vaultRebind" aria-label="按换绑邮箱筛选"><option value="">全部换绑</option><option value="yes">已换绑邮箱</option><option value="no">未换绑</option></select>
       <button id="clearFilters" class="text quiet">重置筛选</button>
     </div>
     <div class="spread" id="selectionBar" hidden>
@@ -612,6 +614,7 @@ dialog .head { overflow-wrap:anywhere }
   <div class="pad stack">
     <div class="stack compact"><div class="spread"><strong>2FA 密钥</strong><button id="copyVaultSecret" class="small">复制密钥</button></div><code id="detailSecret"></code></div>
     <div class="stack compact"><strong>otpauth 链接</strong><code id="detailOtp"></code></div>
+    <div class="stack compact" id="detailRebindWrap" hidden><strong>换绑邮箱记录</strong><div id="detailRebindList" class="stack compact"></div></div>
     <small id="detailTime"></small>
   </div>
 </dialog>
@@ -1145,15 +1148,30 @@ function renderRebind() {
     text('rebindResultWarn', rb.error || '');
   }
   const hist = Array.isArray(rb.history) ? rb.history : [];
-  const sig = JSON.stringify(hist);
+  const kw = emailKey(($('rebindHistorySearch') || {}).value);
+  const filtered = kw ? hist.filter(h => emailKey(h.oldEmail).includes(kw) || emailKey(h.newEmail).includes(kw)) : hist;
+  const sig = kw + '|' + JSON.stringify(filtered);
   if (sig !== rebindHistorySig) {
     rebindHistorySig = sig;
-    text('rebindHistoryCount', hist.length + ' 条');
-    $('rebindHistoryList').innerHTML = hist.map(h =>
-      `<div class="item"><span class="tag ok">${h.changed2fa ? '换邮+2FA' : '已换邮'}</span><div class="grow"><strong>${esc(h.oldEmail)} → ${esc(h.newEmail)}</strong><div class="note">${esc(stamp(h.at,true))}</div></div></div>`
-    ).join('') || '<div class="empty">暂无换绑记录</div>';
+    text('rebindHistoryCount', filtered.length + (kw ? ' / ' + hist.length : '') + ' 条');
+    $('rebindHistoryList').innerHTML = filtered.map(h => {
+      const engTag = h.engine === 'protocol' ? '<span class="tag">纯协议</span>' : h.engine === 'chrome' ? '<span class="tag">Chrome</span>' : '';
+      return `<div class="item"><span class="tag ok">${h.changed2fa ? '换邮+2FA' : '已换邮'}</span>${engTag}<div class="grow"><strong>${esc(h.oldEmail)} → ${esc(h.newEmail)}</strong><div class="note">${esc(stamp(h.at,true))}</div></div></div>`;
+    }).join('') || `<div class="empty">${kw ? '没有匹配的换绑记录' : '暂无换绑记录'}</div>`;
   }
 }
+if ($('rebindHistorySearch')) $('rebindHistorySearch').oninput = () => { rebindHistorySig = ''; renderRebind(); };
+if ($('rebindHistoryCopyBtn')) $('rebindHistoryCopyBtn').onclick = () => {
+  const hist = Array.isArray((state.rebind || {}).history) ? state.rebind.history : [];
+  const kw = emailKey(($('rebindHistorySearch') || {}).value);
+  const filtered = kw ? hist.filter(h => emailKey(h.oldEmail).includes(kw) || emailKey(h.newEmail).includes(kw)) : hist;
+  if (!filtered.length) return toast('暂无可复制的换绑记录', true);
+  const lines = filtered.map(h => {
+    const flags = [h.engine === 'protocol' ? '纯协议' : h.engine === 'chrome' ? 'Chrome' : '', h.changed2fa ? '换邮+2FA' : '已换邮'].filter(Boolean).join('/');
+    return `${stamp(h.at, true)}  ${h.oldEmail} -> ${h.newEmail}  [${flags}]`;
+  });
+  copy(lines.join('\n'));
+};
 $('rebindQuickFillBtn').onclick = applyRebindQuickFill;
 $('rebindQuickInput').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); applyRebindQuickFill(); } };
 $('rebindQuickInput').addEventListener('paste', () => setTimeout(() => { if (parseRebindQuickLine($('rebindQuickInput').value)) applyRebindQuickFill(); }, 0));
@@ -1610,13 +1628,24 @@ async function loadVault() {
     if (version === vaultVersion) $('vaultRefreshBtn').disabled = false;
   }
 }
-const filterIds = ['vaultSearch','vaultPassword','vaultMfa','vaultChange','vaultQuota'];
+const filterIds = ['vaultSearch','vaultPassword','vaultMfa','vaultChange','vaultQuota','vaultRebind'];
+function accountEmailHops(a) {
+  const hist = Array.isArray(a.emailHistory) ? a.emailHistory.slice() : [];
+  if (!hist.length && a.previousEmail) {
+    hist.push({ oldEmail: a.previousEmail, newEmail: a.email, at: a.emailReboundAt || a.updatedAt || '', engine: '', changed2fa: false });
+  }
+  return hist;
+}
 function renderVault() {
   const search = emailKey($('vaultSearch').value);
   const match = (id, flag) => !$(id).value || $(id).value === (flag ? 'yes' : 'no');
   rows = vaultReady ? accounts.filter(a => {
     const meta = metadata(a);
-    return emailKey(a.email).includes(search) && match('vaultPassword',a.password) && match('vaultMfa',a.secret) && match('vaultChange',meta.changed) && (!$('vaultQuota').value || $('vaultQuota').value === meta.quota);
+    const hops = accountEmailHops(a);
+    const hitSearch = !search || emailKey(a.email).includes(search) || emailKey(a.previousEmail).includes(search)
+      || hops.some(h => emailKey(h.oldEmail).includes(search) || emailKey(h.newEmail).includes(search));
+    return hitSearch && match('vaultPassword',a.password) && match('vaultMfa',a.secret) && match('vaultChange',meta.changed)
+      && (!$('vaultQuota').value || $('vaultQuota').value === meta.quota) && match('vaultRebind', hops.length > 0);
   }) : [];
   text('vaultCount',vaultReady ? `${rows.length} / ${accounts.length}` : '—');
   $('vaultEmpty').hidden = !!rows.length;
@@ -1624,6 +1653,10 @@ function renderVault() {
   $('vaultEmpty').classList.toggle('error',!!vaultError);
   $('vaultRows').innerHTML = rows.map((a,i) => {
     const m = metadata(a), key = emailKey(a.email), date = stamp(a.updatedAt || a.createdAt,true).split(' ');
+    const hops = accountEmailHops(a);
+    const prevLine = hops.length
+      ? `<div class="note" style="margin-top:2px;cursor:pointer" data-vault="detail" title="${esc(hops.map(h => `${h.oldEmail} → ${h.newEmail}${h.at ? ' (' + stamp(h.at, true) + ')' : ''}`).join('\n'))}"><span class="tag" style="padding:1px 6px;font-size:11px;margin-right:4px">曾用</span>${esc(hops[0].oldEmail)}${hops.length > 1 ? ` 等 ${hops.length} 次` : ''}</div>`
+      : '';
     const quota = m.exportedAt
       ? `<span class="tag ok" title="${m.exportedMode === 'oauth' ? 'Codex OAuth（含 refresh_token）' : 'Web session'} 导出">已导出</span><br><span class="note">${esc(stamp(m.exportedAt,false))}</span>`
       : m.quota === 'ready' ? '<span class="tag warn">已改 2FA</span><br><span class="note">未导出</span>'
@@ -1635,7 +1668,7 @@ function renderVault() {
       : '<span class="note">未知</span>';
     return `<tr data-index="${i}">
       <td><input type="checkbox" class="sub2Pick" aria-label="选择 ${esc(a.email)}" ${selected.has(key) ? 'checked' : ''}></td>
-      <td class="email" title="创建于 ${stamp(a.createdAt,true)}">${esc(a.email)}</td>
+      <td class="email" title="创建于 ${stamp(a.createdAt,true)}">${esc(a.email)}${prevLine}</td>
       <td>${plan}</td>
       <td>${a.password ? '<button class="text quiet" data-vault="password" aria-pressed="false" title="有密码，点击查看">•••••• 显示</button><code class="pw" hidden></code>' : '<span class="tag warn">无密码</span>'}</td>
       <td>${a.secret || a.otpauth ? `<button class="text" data-vault="detail" title="查看密钥和 otpauth 链接">${a.secret ? '有密钥' : '仅链接'} · 查看</button>` : '<span class="tag warn">无密钥</span>'}</td>
@@ -1671,12 +1704,21 @@ function maskPrivate() {
 }
 function showDetail(a) {
   text('detailEmail',a.email); text('detailSecret',a.secret || '未保存密钥'); text('detailOtp',a.otpauth || '未保存链接');
+  const hops = accountEmailHops(a);
+  if ($('detailRebindWrap') && $('detailRebindList')) {
+    $('detailRebindWrap').hidden = !hops.length;
+    $('detailRebindList').innerHTML = hops.map(h => {
+      const eng = h.engine === 'protocol' ? '纯协议' : h.engine === 'chrome' ? 'Chrome' : '';
+      const meta = [h.at ? stamp(h.at, true) : '', eng, h.changed2fa ? '同步换 2FA' : ''].filter(Boolean).join(' · ');
+      return `<div class="note"><code>${esc(h.oldEmail)}</code> → <code>${esc(h.newEmail)}</code>${meta ? '<br>' + esc(meta) : ''}</div>`;
+    }).join('');
+  }
   text('detailTime',`创建 ${stamp(a.createdAt,true)} · 更新 ${stamp(a.updatedAt,true)}`);
   $('copyVaultSecret').disabled = !a.secret; text('copyVaultSecret','复制密钥');
   $('secretDialog').showModal();
 }
 $('closeSecret').onclick = () => $('secretDialog').close();
-$('secretDialog').onclose = () => { text('detailSecret',''); text('detailOtp',''); };
+$('secretDialog').onclose = () => { text('detailSecret',''); text('detailOtp',''); if ($('detailRebindList')) $('detailRebindList').innerHTML = ''; };
 $('copyVaultSecret').onclick = () => copy($('detailSecret').textContent,'copyVaultSecret');
 $('vaultRows').onclick = e => {
   const btn = e.target.closest('[data-vault]');
