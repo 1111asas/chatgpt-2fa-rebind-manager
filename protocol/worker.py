@@ -390,16 +390,18 @@ def _classify_probe_error(exc: Exception) -> tuple[str, str]:
     return "error", msg[:180]
 
 
-def _probe_with_access(ps, access_token: str) -> tuple[str, str]:
-    from gpt2fa.chatgpt_ops import BackendClient, plan_from_check, token_auth_claims
+def _probe_with_access(ps, access_token: str, session_token: str = "") -> tuple[str, str]:
+    from gpt2fa.chatgpt_ops import BackendClient
+    from gpt2fa.protocol_login import SESSION_COOKIE_NAME
 
+    if session_token:
+        try:
+            ps.session.cookies.set(SESSION_COOKIE_NAME, session_token, domain="chatgpt.com", path="/")
+        except Exception:
+            pass
     client = BackendClient(ps, access_token, log=_log)
-    data = client.check_accounts()
-    claims = token_auth_claims(access_token)
-    jwt_plan = str(claims.get("chatgpt_plan_type") or "")
-    active_id = str(claims.get("chatgpt_account_id") or "")
-    summary = plan_from_check(data, jwt_plan=jwt_plan, active_account_id=active_id)
-    plan_type = str(summary.get("primary_plan") or jwt_plan or "")
+    summary = client.plan()
+    plan_type = str(summary.get("primary_plan") or summary.get("jwt_plan") or "")
     active_until = str(summary.get("active_until") or "")
     return plan_type, active_until
 
@@ -460,7 +462,7 @@ def cmd_probe_alive(payload: dict) -> int:
         _log("使用缓存 accessToken 测活（免登录）")
         try:
             ps = ProtocolSession(proxy=proxy, timeout=timeout, log=_log)
-            plan_type, active_until = _probe_with_access(ps, access_token)
+            plan_type, active_until = _probe_with_access(ps, access_token, session_token)
             return _result({
                 "ok": True,
                 "status": "alive",
@@ -484,7 +486,7 @@ def cmd_probe_alive(payload: dict) -> int:
             new_at = str((lr.session or {}).get("accessToken") or "").strip()
             new_st = str(lr.session_token or session_token).strip()
             ps = ProtocolSession(proxy=proxy, timeout=timeout, log=_log)
-            plan_type, active_until = _probe_with_access(ps, new_at)
+            plan_type, active_until = _probe_with_access(ps, new_at, new_st)
             return _result({
                 "ok": True,
                 "status": "alive",
@@ -552,7 +554,7 @@ def cmd_probe_alive(payload: dict) -> int:
         )
         new_at = str((lr.session or {}).get("accessToken") or "").strip()
         new_st = str(lr.session_token or "").strip()
-        plan_type, active_until = _probe_with_access(ps, new_at)
+        plan_type, active_until = _probe_with_access(ps, new_at, new_st)
         return _result({
             "ok": True,
             "status": "alive",
