@@ -337,14 +337,235 @@ def cmd_rebind_verify(payload: dict) -> int:
     except Exception:
         pass
 
-    return _result({
+    out = {
         "ok": True,
         "old_email": old_email,
         "new_email": new_email,
         "changed2fa": changed2fa,
         "new_secret": new_secret,
         "warn": warn,
-    })
+    }
+    # 会话仍有效时顺手带回 token 供免登录测活复用
+    if not (changed2fa and logout_all):
+        out["access_token"] = str(session.access_token or "")
+        out["session_token"] = str(session.ps.session_token() or "")
+    return _result(out)
+
+
+def _jwt_exp_sec(token: str) -> int:
+    import base64
+    parts = str(token or "").strip().split(".")
+    if len(parts) < 2:
+        return 0
+    try:
+        seg = parts[1] + "=" * (-len(parts[1]) % 4)
+        data = json.loads(base64.urlsafe_b64decode(seg))
+        val = int(data.get("exp") or 0)
+        return val if val > 0 else 0
+    except Exception:
+        return 0
+
+
+def _classify_probe_error(exc: Exception) -> tuple[str, str]:
+    raw_code = str(getattr(exc, "code", "") or "").strip().lower()
+    raw_status = int(getattr(exc, "status", 0) or 0)
+    msg = str(exc or "").strip() or type(exc).__name__
+    low = (raw_code + " " + msg).lower()
+
+    if any(k in low for k in ("account_deactivated", "deactivated", "account has been deleted", "suspended", "user_deactivated", "banned")):
+        return "banned", "账号已封禁/停用"
+    if raw_code in ("password_incorrect", "invalid_credentials", "wrong_password", "incorrect_password", "invalid_password"):
+        return "bad_password", "密码错误"
+    if raw_code in ("totp_invalid", "incorrect_code", "totp_factor_missing"):
+        return "bad_2fa", "2FA 密钥失效"
+    if raw_code in ("phone_required", "phone_verification_required", "email_verification_required", "challenge_blocked", "turnstile_required"):
+        _, hint = _map_error(exc, "NEED_VERIFY")
+        return "need_verify", hint
+    if raw_status == 401 or raw_code in ("http_401", "cookie_expired", "session_missing", "missing_cookie", "invalid_grant", "refresh_token_reused", "unauthorized"):
+        return "token_expired", "缓存凭证已过期"
+    if raw_code == "proxy_error":
+        return "error", f"网络/代理失败：{msg}"
+    if raw_code == "rate_limited" or raw_status == 429:
+        return "need_verify", "触发上游限流（429），请稍后再试"
+    return "error", msg[:180]
+
+
+def _probe_with_access(ps, access_token: str) -> tuple[str, str]:
+    from gpt2fa.chatgpt_ops import BackendClient, plan_from_check, token_auth_claims
+
+    client = BackendClient(ps, access_token, log=_log)
+    data = client.check_accounts()
+    claims = token_auth_claims(access_token)
+    jwt_plan = str(claims.get("chatgpt_plan_type") or "")
+    active_id = str(claims.get("chatgpt_account_id") or "")
+    summary = plan_from_check(data, jwt_plan=jwt_plan, active_account_id=active_id)
+    plan_type = str(summary.get("primary_plan") or jwt_plan or "")
+    active_until = str(summary.get("active_until") or "")
+    return plan_type, active_until
+
+
+def _refresh_oauth_token(ps, refresh_token: str) -> tuple[str, str]:
+    from gpt2fa.protocol_login import ProtocolError
+
+    resp = ps.post(
+        "https://auth.openai.com/oauth/token",
+        headers={"content-type": "application/json", "accept": "application/json"},
+        data=json.dumps({
+            "grant_type": "refresh_token",
+            "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+            "refresh_token": refresh_token,
+        }),
+    )
+    status = int(getattr(resp, "status_code", 0) or 0)
+    text = str(getattr(resp, "text", "") or "")
+    if status >= 400:
+        low = text.lower()
+        if any(k in low for k in ("account_deactivated", "deactivated", "user_deactivated", "suspended")):
+            raise ProtocolError("account_deactivated", code="account_deactivated", retryable=False)
+        if any(k in low for k in ("invalid_grant", "refresh_token_reused", "refresh_token_expired")) or status == 401:
+            raise ProtocolError("refresh_token 已失效", code="invalid_grant", retryable=False)
+        raise ProtocolError(f"刷新 OAuth token 失败 HTTP {status}: {text[:160]}", code=f"http_{status}", retryable=False)
+    try:
+        data = resp.json()
+    except Exception as exc:
+        raise ProtocolError(f"OAuth token 响应异常: {exc}", code="invalid_json", retryable=False) from exc
+    access = str(data.get("access_token") or "").strip()
+    new_rt = str(data.get("refresh_token") or refresh_token).strip()
+    if not access:
+        raise ProtocolError("OAuth 未返回 access_token", code="invalid_grant", retryable=False)
+    return access, new_rt
+
+
+def cmd_probe_alive(payload: dict) -> int:
+    import time
+    from gpt2fa.protocol_login import ProtocolSession, login_with_password, refresh_with_cookie
+
+    email = str(payload.get("email") or "").strip()
+    password = str(payload.get("password") or "")
+    totp_secret = str(payload.get("totp_secret") or "").strip()
+    access_token = str(payload.get("access_token") or "").strip()
+    session_token = str(payload.get("session_token") or "").strip()
+    refresh_token = str(payload.get("refresh_token") or "").strip()
+    allow_login = bool(payload.get("allow_login", False))
+    proxy = str(payload.get("proxy") or "").strip()
+    timeout = _timeout(payload.get("timeout", 40))
+
+    has_any_token = bool(access_token or session_token or refresh_token)
+    now_sec = int(time.time())
+    last_err_status = ""
+    last_err_msg = ""
+
+    # 1. 未过期的 accessToken 直接只读测活（0 登录）
+    if access_token and _jwt_exp_sec(access_token) > now_sec + 60:
+        _log("使用缓存 accessToken 测活（免登录）")
+        try:
+            ps = ProtocolSession(proxy=proxy, timeout=timeout, log=_log)
+            plan_type, active_until = _probe_with_access(ps, access_token)
+            return _result({
+                "ok": True,
+                "status": "alive",
+                "source": "access_token",
+                "message": "存活（复用缓存 Token）",
+                "plan_type": plan_type,
+                "active_until": active_until,
+            })
+        except Exception as exc:
+            st, msg = _classify_probe_error(exc)
+            if st == "banned":
+                return _result({"ok": True, "status": "banned", "source": "access_token", "message": msg})
+            last_err_status, last_err_msg = st, msg
+            _log(f"缓存 accessToken 测活未通过：{msg}")
+
+    # 2. session-token Cookie 静默刷新（不走密码+2FA登录）
+    if session_token:
+        _log("使用缓存 session-token 静默刷新测活")
+        try:
+            lr = refresh_with_cookie(session_token, proxy=proxy, timeout=timeout, log=_log)
+            new_at = str((lr.session or {}).get("accessToken") or "").strip()
+            new_st = str(lr.session_token or session_token).strip()
+            ps = ProtocolSession(proxy=proxy, timeout=timeout, log=_log)
+            plan_type, active_until = _probe_with_access(ps, new_at)
+            return _result({
+                "ok": True,
+                "status": "alive",
+                "source": "session_cookie",
+                "message": "存活（Cookie 静默刷新）",
+                "plan_type": plan_type,
+                "active_until": active_until,
+                "access_token": new_at,
+                "session_token": new_st,
+            })
+        except Exception as exc:
+            st, msg = _classify_probe_error(exc)
+            if st == "banned":
+                return _result({"ok": True, "status": "banned", "source": "session_cookie", "message": msg})
+            last_err_status, last_err_msg = st, msg
+            _log(f"session-token 刷新未通过：{msg}")
+
+    # 3. OAuth refresh_token 静默刷新（不走密码+2FA登录）
+    if refresh_token:
+        _log("使用缓存 refresh_token 静默刷新测活")
+        try:
+            ps = ProtocolSession(proxy=proxy, timeout=timeout, log=_log)
+            new_at, new_rt = _refresh_oauth_token(ps, refresh_token)
+            plan_type, active_until = _probe_with_access(ps, new_at)
+            return _result({
+                "ok": True,
+                "status": "alive",
+                "source": "oauth_refresh",
+                "message": "存活（OAuth 静默续期）",
+                "plan_type": plan_type,
+                "active_until": active_until,
+                "access_token": new_at,
+                "refresh_token": new_rt,
+            })
+        except Exception as exc:
+            st, msg = _classify_probe_error(exc)
+            if st == "banned":
+                return _result({"ok": True, "status": "banned", "source": "oauth_refresh", "message": msg})
+            last_err_status, last_err_msg = st, msg
+            _log(f"refresh_token 刷新未通过：{msg}")
+
+    # 4. 默认不自动重登
+    if not allow_login:
+        if last_err_status in ("need_verify", "error"):
+            return _result({"ok": True, "status": last_err_status, "source": "cache", "message": last_err_msg})
+        if not has_any_token:
+            return _result({"ok": True, "status": "no_token", "source": "cache", "message": "暂无缓存凭证（可勾选重登或先改2FA/回传/导出）"})
+        return _result({"ok": True, "status": "token_expired", "source": "cache", "message": last_err_msg or "缓存凭证已过期（可勾选重登复测）"})
+
+    # 5. 用户显式允许重登时才用密码 + 2FA 登录并缓存新 token
+    if not email or not password or not totp_secret:
+        return _result({"ok": True, "status": "error", "source": "relogin", "message": "缺少密码或 2FA 密钥，无法重登测活"})
+
+    _log("缓存不可用，按设置执行协议重登测活")
+    try:
+        ps = ProtocolSession(proxy=proxy, timeout=timeout, log=_log)
+        lr = login_with_password(
+            email=email,
+            password=password,
+            totp_secret=totp_secret,
+            proxy=proxy,
+            timeout=timeout,
+            log=_log,
+            session=ps,
+        )
+        new_at = str((lr.session or {}).get("accessToken") or "").strip()
+        new_st = str(lr.session_token or "").strip()
+        plan_type, active_until = _probe_with_access(ps, new_at)
+        return _result({
+            "ok": True,
+            "status": "alive",
+            "source": "relogin",
+            "message": "存活（重登验证并已缓存凭证）",
+            "plan_type": plan_type,
+            "active_until": active_until,
+            "access_token": new_at,
+            "session_token": new_st,
+        })
+    except Exception as exc:
+        st, msg = _classify_probe_error(exc)
+        return _result({"ok": True, "status": st, "source": "relogin", "message": msg})
 
 
 COMMANDS = {
@@ -353,6 +574,7 @@ COMMANDS = {
     "rebind-begin": cmd_rebind_begin,
     "rebind-resend": cmd_rebind_resend,
     "rebind-verify": cmd_rebind_verify,
+    "probe-alive": cmd_probe_alive,
 }
 
 

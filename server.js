@@ -92,6 +92,7 @@ const S = {
   queue: null,
   currentItem: null,
   codexBusy: false,
+  codexRunId: 0,
   sub2ExportBusy: false,
   deadline: 0, // 单账号「待回传」倒计时截止时间（ms）
   rebind: emptyRebindState(),
@@ -294,6 +295,35 @@ function queueSummary() {
   };
 }
 
+// 账号测活并发池（仅内存状态，不透传任何 token）
+const ALIVE = {
+  running: false,
+  cancel: false,
+  allowLogin: false,
+  concurrency: 5,
+  total: 0,
+  done: 0,
+  active: 0,
+  startedAt: 0,
+  finishedAt: 0,
+  stats: { alive: 0, banned: 0, token_expired: 0, no_token: 0, bad_password: 0, bad_2fa: 0, need_verify: 0, error: 0 },
+  results: [],
+};
+function aliveSnapshot() {
+  return {
+    running: !!ALIVE.running,
+    allowLogin: !!ALIVE.allowLogin,
+    concurrency: ALIVE.concurrency,
+    total: ALIVE.total,
+    done: ALIVE.done,
+    active: ALIVE.active,
+    startedAt: ALIVE.startedAt,
+    finishedAt: ALIVE.finishedAt,
+    stats: { ...ALIVE.stats },
+    results: ALIVE.results.slice(-60),
+  };
+}
+
 function snapshot() {
   const qs = store.quotaState();
   return {
@@ -310,6 +340,7 @@ function snapshot() {
     remainingMs: S.deadline ? Math.max(0, S.deadline - Date.now()) : 0,
     limits: limitsSnapshot(),
     export: exportSnapshot(),
+    aliveCheck: aliveSnapshot(),
     rebind: { ...S.rebind, history: store.loadRebindHistory().slice(0, 200) },
     rebindBatch: rebindBatchSummary(),
     // 兼容旧字段（已不再作为门槛）：仅表示「已改 2FA / 曾经回传或导出」
@@ -360,11 +391,23 @@ function serveStatic(res, file) {
   fs.createReadStream(full).pipe(res);
 }
 
+async function closeBrowserFast(b, ms = 2000) {
+  if (!b || typeof b.close !== 'function') return;
+  try {
+    await Promise.race([b.close().catch(() => {}), sleep(ms)]);
+  } catch {}
+}
+
 async function cleanupBrowser() {
-  try { if (S.browser) await S.browser.close(); } catch {}
-  try { if (S.ctl && S.ctl.browser) await S.ctl.browser.close(); } catch {}
+  const b1 = S.browser;
+  const b2 = S.ctl && S.ctl.browser;
+  if (S.ctl) S.ctl.cancelled = true;
   S.browser = null; S.context = null; S.page = null; S.ctl = null;
   frameCache.clear();
+  const tasks = [];
+  if (b1) tasks.push(closeBrowserFast(b1, 2000));
+  if (b2 && b2 !== b1) tasks.push(closeBrowserFast(b2, 2000));
+  if (tasks.length) await Promise.all(tasks);
 }
 
 function browserAlive(b) {
@@ -826,6 +869,7 @@ function vaultSnapshot() {
   return {
     accounts: store.list().map((a) => {
       const emailHistory = store.buildEmailHistory(a, rebindHist);
+      const tMeta = store.tokenMeta(a.email);
       return {
         email: a.email, password: a.password || '', secret: a.secret || '',
         otpauth: a.otpauth || '', createdAt: a.createdAt || '', updatedAt: a.updatedAt || '',
@@ -836,9 +880,164 @@ function vaultSnapshot() {
         previousEmail: a.previousEmail || (emailHistory[0] && emailHistory[0].oldEmail) || '',
         emailReboundAt: a.emailReboundAt || (emailHistory[0] && emailHistory[0].at) || '',
         emailHistory,
+        category: a.category || '',
+        note: a.note || '',
+        healthStatus: a.healthStatus || '',
+        healthMessage: a.healthMessage || '',
+        healthCheckedAt: a.healthCheckedAt || '',
+        healthSource: a.healthSource || '',
+        hasCachedToken: tMeta.hasCachedToken,
+        cachedTokenKind: tMeta.cachedTokenKind,
+        cachedTokenAt: tMeta.cachedTokenAt,
+        accessValid: tMeta.accessValid,
       };
     }),
   };
+}
+
+async function handleVaultMeta(req, res) {
+  const b = await readBody(req);
+  const email = String(b.email || '').trim();
+  if (!email) return json(res, 400, { error: '缺少邮箱' });
+  const rec = store.updateMeta(email, {
+    category: b.category !== undefined ? String(b.category) : undefined,
+    note: b.note !== undefined ? String(b.note) : undefined,
+  });
+  if (!rec) return json(res, 404, { error: '仓库里没有找到该账号' });
+  json(res, 200, { ok: true, email: rec.email, category: rec.category || '', note: rec.note || '' });
+}
+
+async function handleVaultCategory(req, res) {
+  const b = await readBody(req);
+  const emails = Array.isArray(b.emails) ? b.emails : [];
+  if (!emails.length) return json(res, 400, { error: '请选择至少一个账号' });
+  const count = store.batchSetCategory(emails, String(b.category || ''));
+  json(res, 200, { ok: true, count, category: String(b.category || '').trim().slice(0, 32) });
+}
+
+async function handleVaultCheckAlive(req, res) {
+  if (ALIVE.running) return json(res, 409, { error: '测活任务正在进行中，请稍候或先停止。' });
+  const b = await readBody(req);
+  const allowLogin = !!b.allowLogin;
+  const wantEmails = Array.isArray(b.emails)
+    ? b.emails.map((x) => String(x || '').trim()).filter(Boolean)
+    : [];
+  const allAccounts = store.list();
+  const targets = wantEmails.length
+    ? allAccounts.filter((a) => wantEmails.some((e) => e.toLowerCase() === String(a.email).toLowerCase()))
+    : allAccounts;
+  if (!targets.length) return json(res, 400, { error: '没有可测活的账号' });
+
+  const st = store.loadSettings();
+  const concurrency = Math.min(Math.max(1, parseInt(st.protocolSlots, 10) || 5), Math.min(20, targets.length));
+
+  ALIVE.running = true;
+  ALIVE.cancel = false;
+  ALIVE.allowLogin = allowLogin;
+  ALIVE.concurrency = concurrency;
+  ALIVE.total = targets.length;
+  ALIVE.done = 0;
+  ALIVE.active = 0;
+  ALIVE.startedAt = Date.now();
+  ALIVE.finishedAt = 0;
+  ALIVE.stats = { alive: 0, banned: 0, token_expired: 0, no_token: 0, bad_password: 0, bad_2fa: 0, need_verify: 0, error: 0 };
+  ALIVE.results = [];
+
+  pushLog(`开始一键测活：${targets.length} 个账号 · 并发 ${concurrency} · ${allowLogin ? '无缓存/过期允许重登' : '仅使用缓存 Token（免登录）'}`);
+
+  (async () => {
+    const queue = targets.slice();
+    let idx = 0;
+    let active = 0;
+    await new Promise((resolve) => {
+      let doneAll = false;
+      const finish = () => {
+        if (!doneAll && active === 0 && (queue.length === 0 || ALIVE.cancel)) {
+          doneAll = true;
+          resolve();
+        }
+      };
+      const pump = () => {
+        if (doneAll) return;
+        while (active < concurrency && queue.length && !ALIVE.cancel) {
+          const acc = queue.shift();
+          const curIdx = idx++;
+          active++;
+          ALIVE.active = active;
+          (async () => {
+            const cached = store.getToken(acc.email) || {};
+            const proxy = protocolLib.resolveProxy(st, curIdx);
+            const r = await protocolLib.protocolProbeAlive({
+              email: acc.email,
+              password: allowLogin ? (acc.password || '') : '',
+              totpSecret: allowLogin ? (acc.secret || '') : '',
+              accessToken: cached.accessToken || '',
+              sessionToken: cached.sessionToken || '',
+              refreshToken: cached.refreshToken || '',
+              allowLogin,
+              proxy,
+              timeoutSec: st.protocolTimeoutSec,
+              pythonPath: st.protocolPython,
+              onSpawn: trackProc,
+            });
+            if (ALIVE.cancel) return;
+            const status = r.status || (r.ok ? 'error' : 'error');
+            const message = r.message || (r.ok ? '' : '测活失败');
+            const source = r.source || '';
+            if (r.access_token || r.session_token || r.refresh_token) {
+              store.saveToken(acc.email, {
+                accessToken: r.access_token || '',
+                sessionToken: r.session_token || '',
+                refreshToken: r.refresh_token || '',
+                source: source || 'probe_alive',
+              });
+            }
+            store.updateHealth(acc.email, {
+              status,
+              message,
+              source,
+              planType: r.plan_type || '',
+              planExpiresAt: r.active_until || '',
+            });
+            ALIVE.done++;
+            ALIVE.stats[status] = (ALIVE.stats[status] || 0) + 1;
+            ALIVE.results.push({ email: acc.email, status, message, planType: r.plan_type || '', source });
+            if (ALIVE.results.length > 200) ALIVE.results.shift();
+            if (status === 'banned' || status === 'bad_password' || status === 'bad_2fa') {
+              pushLog(`[测活] ${acc.email} → ${status}：${message}`);
+            }
+          })().catch((e) => {
+            if (ALIVE.cancel) return;
+            store.updateHealth(acc.email, { status: 'error', message: String((e && e.message) || e), source: 'probe' });
+            ALIVE.done++;
+            ALIVE.stats.error = (ALIVE.stats.error || 0) + 1;
+          }).finally(() => {
+            active--;
+            ALIVE.active = active;
+            pump();
+            finish();
+          });
+        }
+        finish();
+      };
+      pump();
+    });
+    ALIVE.running = false;
+    ALIVE.active = 0;
+    ALIVE.finishedAt = Date.now();
+    pushLog(`测活完成：存活 ${ALIVE.stats.alive} · 封号 ${ALIVE.stats.banned} · 无缓存/过期 ${(ALIVE.stats.no_token || 0) + (ALIVE.stats.token_expired || 0)} · 密码/2FA错 ${(ALIVE.stats.bad_password || 0) + (ALIVE.stats.bad_2fa || 0)} · 需验证/错误 ${(ALIVE.stats.need_verify || 0) + (ALIVE.stats.error || 0)}`);
+  })();
+
+  json(res, 200, { ok: true, total: targets.length, concurrency, allowLogin });
+}
+
+async function handleVaultCheckAliveStop(req, res) {
+  if (ALIVE.running) {
+    ALIVE.cancel = true;
+    killAllProcs();
+    pushLog('已请求停止测活任务');
+  }
+  json(res, 200, { ok: true });
 }
 
 /** 只把账号行存进仓库（不执行任何浏览器操作）。 */
@@ -897,6 +1096,7 @@ async function handleCodex(req, res) {
     String(S.creds.email).toLowerCase() === String(target.email).toLowerCase());
   const q = queueObj();
 
+  const runId = ++S.codexRunId;
   S.codexBusy = true;
   if (S.phase !== 'queue') S.phase = 'codex';
   S.steps.codex = 'active';
@@ -905,6 +1105,7 @@ async function handleCodex(req, res) {
     (useWorker ? '槽位' + worker.slot + ' 已登录的浏览器' : (useSinglePage ? '当前已登录的浏览器' : '新建无痕浏览器登录')) + '）…');
 
   (async () => {
+    const stale = () => runId !== S.codexRunId || (S.ctl && S.ctl.cancelled);
     try {
       let cb;
       if (useWorker) {
@@ -917,11 +1118,17 @@ async function handleCodex(req, res) {
       } else {
         const creds = { email: target.record.email, password: target.record.password, secret: target.record.secret, newSecret: target.record.secret };
         await cleanupBrowser();
+        if (stale()) return;
         S.ctl = makeCtl();
         const r = await runCodexStandalone(link, creds, S.ctl);
+        if (stale()) {
+          await closeBrowserFast(r.browser, 2000);
+          return;
+        }
         cb = r.callback;
         S.browser = r.browser; S.page = r.page;
       }
+      if (stale()) return;
       S.codexCallback = cb;
       S.steps.codex = 'done';
       pushLog('已拿到 Codex 回调链接 ✅（' + target.email + '）');
@@ -943,6 +1150,10 @@ async function handleCodex(req, res) {
         if (q.running) { S.phase = 'queue'; fillQueueSlots(); } else S.phase = 'done';
       }
     } catch (e) {
+      if (stale() || (e && e.cancelled)) {
+        if (e && e.browser) await closeBrowserFast(e.browser, 2000);
+        return;
+      }
       if (useWorker) {
         retainWorkerBrowser(worker, e);
         worker.status = 'ready'; worker.error = e.message || String(e); worker.updatedAt = Date.now();
@@ -959,7 +1170,7 @@ async function handleCodex(req, res) {
       pushLog('Codex 链接处理失败：' + e.message);
       if (browserIsOpen()) pushLog('浏览器保持打开（停在出错页面）—— 可手动查看/完成授权；确认结束后点「取消并关闭浏览器」。');
     } finally {
-      S.codexBusy = false;
+      if (runId === S.codexRunId) S.codexBusy = false;
       maybeFinishQueue();
     }
   })();
@@ -1158,6 +1369,9 @@ async function runExportPool(emails, mode, split) {
           sub2Event('▶ ' + target + '：复用槽位' + w.slot + ' 已登录的浏览器做 Codex OAuth 授权…');
           w.status = 'exporting'; w.updatedAt = Date.now();
           const tk = (await runCodexOAuthOnPage(w.page, w.ctl, oauthLib, { email: target })).tokens || {};
+          if (tk.access_token || tk.refresh_token) {
+            store.saveToken(target, { accessToken: tk.access_token, refreshToken: tk.refresh_token, source: 'oauth_export' });
+          }
           const acc = sub2apiConv.buildSub2apiAccountFromOAuth(tk, { name: target, email: target });
           accountsOut.push(acc);
           const planInfo = sub2apiConv.planInfoFromTokens(tk);
@@ -1187,6 +1401,9 @@ async function runExportPool(emails, mode, split) {
             sub2Event('▶ ' + target + '：Codex OAuth 授权（第 ' + attempt + ' 次）…');
             const r = await captureCodexOAuth({ email: target, password: account.password, secret: account.secret }, ctl, oauthLib);
             const tk = r.tokens || {};
+            if (tk.access_token || tk.refresh_token) {
+              store.saveToken(target, { accessToken: tk.access_token, refreshToken: tk.refresh_token, source: 'oauth_export' });
+            }
             acc = sub2apiConv.buildSub2apiAccountFromOAuth(tk, { name: target, email: target });
             planInfo = sub2apiConv.planInfoFromTokens(tk);
             exp = Number((sub2apiConv.decodeJwtPayload(tk.access_token) || {}).exp || 0);
@@ -1349,10 +1566,17 @@ async function handleBrowserInput(req, res, kind) {
 async function handleCancel(req, res) {
   const q = queueObj();
   const wasExporting = !!S.sub2ExportBusy;
+  const wasCodex = !!S.codexBusy;
   if (wasExporting) EXPORT.cancel = true;
+  if (ALIVE.running) ALIVE.cancel = true;
+  S.codexRunId++;
+  S.codexBusy = false;
+  if (S.ctl) S.ctl.cancelled = true;
+  if (S.steps && S.steps.codex === 'active') S.steps.codex = 'pending';
   killAllProcs();
   if (q.running) { q.stopRequested = true; q.running = false; persistQueue(); }
   for (const w of [...Q.workers]) {
+    if (w.ctl) w.ctl.cancelled = true;
     const it = w.item;
     if (it) {
       if (it.status === 'running') { it.status = 'pending'; it.step = ''; it.error = ''; }
@@ -1372,6 +1596,7 @@ async function handleCancel(req, res) {
     REBIND_Q.stopRequested = true;
     REBIND_Q.running = false;
     for (const rw of [...REBIND_Q.workers]) {
+      if (rw.ctl) rw.ctl.cancelled = true;
       if (rw.item && rw.item.status === 'running') { rw.item.status = 'pending'; rw.item.stage = ''; rw.item.slot = ''; }
       if (rw.protoStateFile) unlinkQuiet(rw.protoStateFile);
       await closeRebindBatchWorker(rw);
@@ -1388,7 +1613,7 @@ async function handleCancel(req, res) {
     unlinkQuiet(S._rebindProtoStateFile);
     S._rebindProtoStateFile = '';
   }
-  pushLog('已取消，正在清理会话与浏览器。' + (wasExporting ? '正在进行的 sub2api 导出会被中断（已导出的文件保留）。' : wasRebindBatch ? '已停止批量换绑邮箱队列。' : wasRebind ? '已取消当前邮箱换绑会话。' : '已改好的 2FA 不受影响，可稍后在「sub2api 导出」重新登录导出。'));
+  pushLog('已取消，已释放任务状态并清理浏览器。' + (wasCodex ? 'Codex 回传已中断，可立即操作其他功能。' : wasExporting ? '正在进行的 sub2api 导出会被中断（已导出的文件保留）。' : wasRebindBatch ? '已停止批量换绑邮箱队列。' : wasRebind ? '已取消当前邮箱换绑会话。' : '已改好的 2FA 不受影响，可稍后在「sub2api 导出」重新登录导出。'));
   await cleanupBrowser();
   json(res, 200, { ok: true });
 }
@@ -1445,6 +1670,13 @@ async function completeRebindAfterVerify(oldEmail, newEmail, protoResult = null)
     } else {
       S.rebind.error = protoResult.warn || '';
       S.rebind.message = '纯协议换绑成功：' + oldEmail + ' → ' + newEmail;
+    }
+    if (protoResult.access_token || protoResult.session_token) {
+      store.saveToken(newEmail, {
+        accessToken: protoResult.access_token || '',
+        sessionToken: protoResult.session_token || '',
+        source: 'protocol_rebind',
+      });
     }
     S.rebind.stage = 'done';
     S.rebind.completedAt = Date.now();
@@ -2050,6 +2282,13 @@ function startRebindBatchWorker(item, slot) {
         } else if (verRes.warn) {
           item.warn = verRes.warn;
         }
+        if (verRes.access_token || verRes.session_token) {
+          store.saveToken(item.newEmail, {
+            accessToken: verRes.access_token || '',
+            sessionToken: verRes.session_token || '',
+            source: 'protocol_rebind',
+          });
+        }
         try {
           store.appendRebindHistory({ oldEmail: item.email, newEmail: item.newEmail, changed2fa, newSecretPresent: !!newSecret, engine: 'protocol' });
         } catch {}
@@ -2338,6 +2577,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/api/vault') return json(res, 200, vaultSnapshot());
     if (req.method === 'POST' && u.pathname === '/api/vault/add') return await handleVaultAdd(req, res);
     if (req.method === 'POST' && u.pathname === '/api/vault/delete') return await handleVaultDelete(req, res);
+    if (req.method === 'POST' && u.pathname === '/api/vault/meta') return await handleVaultMeta(req, res);
+    if (req.method === 'POST' && u.pathname === '/api/vault/category') return await handleVaultCategory(req, res);
+    if (req.method === 'POST' && u.pathname === '/api/vault/check-alive') return await handleVaultCheckAlive(req, res);
+    if (req.method === 'POST' && u.pathname === '/api/vault/check-alive/stop') return await handleVaultCheckAliveStop(req, res);
     if (req.method === 'POST' && u.pathname === '/api/sub2api/export') return await handleSub2Export(req, res);
     if (req.method === 'GET' && u.pathname === '/api/sub2api/status') return await handleSub2Status(req, res);
     if (req.method === 'GET' && u.pathname === '/api/sub2api/events') return await handleSub2Events(req, res, u);
