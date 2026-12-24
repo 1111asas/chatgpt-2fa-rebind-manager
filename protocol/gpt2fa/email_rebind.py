@@ -129,10 +129,16 @@ def _valid_6_digit(code: str) -> bool:
     return bool(re.fullmatch(r"\d{6}", code or ""))
 
 
-def mail_code_from_messages(messages: list[dict[str, Any]], *, since_ts: float = 0.0) -> str:
+def mail_code_from_messages(
+    messages: list[dict[str, Any]],
+    *,
+    since_ts: float = 0.0,
+    exclude_codes: set[str] | list[str] | None = None,
+) -> str:
     """从邮件列表中寻找验证码；优先 6 位数字，忽略发码时间之前（留 120s 容差）的旧邮件。"""
     from datetime import datetime, timezone
 
+    excluded = {str(c or "").strip().upper() for c in (exclude_codes or []) if str(c or "").strip()}
     items = sorted(messages or [], key=lambda m: str(m.get("date") or ""), reverse=True)
     for m in items:
         d = str(m.get("date") or "")
@@ -145,13 +151,35 @@ def mail_code_from_messages(messages: list[dict[str, Any]], *, since_ts: float =
                     continue
             except Exception:
                 pass
-        codes = extract_codes(str(m.get("subject") or ""), str(m.get("text") or ""), str(m.get("html") or ""))
+        codes = [
+            c
+            for c in extract_codes(str(m.get("subject") or ""), str(m.get("text") or ""), str(m.get("html") or ""))
+            if str(c or "").strip().upper() not in excluded
+        ]
         for c in codes:
             if _valid_6_digit(c):
                 return c
         if codes:
             return codes[0]
     return ""
+
+
+def _normalize_mail_api(mail_server: str = "") -> tuple[str, dict[str, str]]:
+    raw = str(mail_server or "").strip().rstrip("/")
+    if not raw or not raw.lower().startswith(("http://", "https://")):
+        return MAIL_API_BASE, dict(MAIL_HEADERS)
+    if raw.lower().endswith("/api"):
+        origin = raw[:-4]
+        api_base = raw
+    else:
+        origin = raw
+        api_base = f"{raw}/api"
+    headers = {
+        "Content-Type": "application/json",
+        "Origin": origin,
+        "Referer": f"{origin}/",
+    }
+    return api_base, headers
 
 
 def fetch_mail_messages(
@@ -161,8 +189,10 @@ def fetch_mail_messages(
     *,
     folder: str = "inbox",
     limit: int = 10,
+    mail_server: str = "",
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
     """调用接码服务拉取新邮箱邮件，返回 (messages, new_refresh_token)。失败时 messages 为 None。"""
+    api_base, headers = _normalize_mail_api(mail_server)
     payload = {
         "email": str(email or "").strip().lower(),
         "clientId": str(client_id or "").strip(),
@@ -172,8 +202,8 @@ def fetch_mail_messages(
     }
     body = json.dumps(payload).encode("utf-8")
     for ep in ("imap", "graph"):
-        url = f"{MAIL_API_BASE}/{ep}"
-        req = urllib.request.Request(url, data=body, headers=MAIL_HEADERS)
+        url = f"{api_base}/{ep}"
+        req = urllib.request.Request(url, data=body, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -200,6 +230,9 @@ def wait_for_mail_code(
     max_wait: float = 180.0,
     poll: float = 5.0,
     since_ts: float = 0.0,
+    mail_server: str = "",
+    exclude_codes: set[str] | list[str] | None = None,
+    cancel_event: Any = None,
     log: Callable[[str], None] | None = None,
 ) -> tuple[str, str, str]:
     """轮询新邮箱等待验证码，返回 (code, refresh_token, error)。"""
@@ -209,9 +242,13 @@ def wait_for_mail_code(
     last_err = ""
     attempt = 0
     while time.time() < deadline:
+        if cancel_event is not None and hasattr(cancel_event, "is_set") and cancel_event.is_set():
+            return "", token, "已取消自动取码"
         attempt += 1
         try:
-            messages, new_token = fetch_mail_messages(new_email, client_id, token)
+            messages, new_token = fetch_mail_messages(
+                new_email, client_id, token, mail_server=mail_server
+            )
         except Exception as exc:
             messages, new_token, err = None, None, str(exc)
             last_err = err
@@ -222,12 +259,17 @@ def wait_for_mail_code(
         if messages is None:
             last_err = last_err or "取件失败（凭证可能失效或接口异常）"
         else:
-            code = mail_code_from_messages(messages, since_ts=since_ts)
+            code = mail_code_from_messages(messages, since_ts=since_ts, exclude_codes=exclude_codes)
             if code:
-                emit(f"已从新邮箱读取到验证码（第 {attempt} 次轮询）")
+                emit(f"已从邮箱读取到验证码（第 {attempt} 次轮询）")
                 return code, token, ""
             last_err = ""
-        time.sleep(max(0.5, float(poll or 5.0)))
+        wait_sec = max(0.5, float(poll or 5.0))
+        if cancel_event is not None and hasattr(cancel_event, "wait"):
+            if cancel_event.wait(wait_sec):
+                return "", token, "已取消自动取码"
+        else:
+            time.sleep(wait_sec)
     return "", token, (last_err or f"{int(max_wait)} 秒内未在最新邮件里找到验证码，请检查凭证或手动填写")
 
 
@@ -314,6 +356,7 @@ def begin_email_rebind(
     locale: str = "",
     stage_cb: Callable[[str], None] | None = None,
     log: Callable[[str], None] | None = None,
+    mail_creds: dict[str, Any] | None = None,
 ) -> EmailRebindSession:
     """登录旧账号并请求向新邮箱发送验证码，返回可用于 verify 的会话。"""
     from .protocol_login import ProtocolSession, login_with_password
@@ -349,6 +392,7 @@ def begin_email_rebind(
             stage_cb=stage_cb,
             log=emit,
             session=ps,
+            mail_creds=mail_creds,
         )
         session = res.session if isinstance(getattr(res, "session", None), dict) else {}
         access_token = str(session.get("accessToken") or "").strip()

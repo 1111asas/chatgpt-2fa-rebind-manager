@@ -81,6 +81,7 @@ def rebind_account(
     on_activated: Callable[[str], None] | None = None,
     login_result: ProtocolLoginResult | None = None,
     session: ProtocolSession | None = None,
+    mail_creds: dict[str, Any] | None = None,
 ) -> RebindOutcome:
     """Log in (unless a fresh session is supplied), then rebind 2FA and clean up."""
     started = time.time()
@@ -122,6 +123,7 @@ def rebind_account(
                 stage_cb=stage_cb,
                 log=emit,
                 session=ps,
+                mail_creds=mail_creds,
             )
         except Exception as exc:
             outcome.error = str(exc)

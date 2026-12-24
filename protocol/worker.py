@@ -58,7 +58,7 @@ _CODE_MAP = {
     "totp_factor_missing": ("MFA_FAILED", "2FA 校验失败：未识别到 2FA 因子 factor_id"),
     "phone_required": ("PHONE_REQUIRED", "该账号要求手机号验证，纯协议无法自动完成"),
     "phone_verification_required": ("PHONE_REQUIRED", "该账号要求手机号验证，纯协议无法自动完成"),
-    "email_verification_required": ("EMAIL_VERIFY_REQUIRED", "该账号要求邮箱验证码验证，纯协议无法自动完成"),
+    "email_verification_required": ("EMAIL_VERIFY_REQUIRED", "该账号要求邮箱验证码，请先在「账号仓库」导入该邮箱收件凭证后重试"),
     "proxy_error": ("PROXY_ERROR", "网络/代理连接失败，请检查代理配置"),
     "rate_limited": ("RATE_LIMITED", "触发上游限流（429），请稍后重试或降低并发"),
     "challenge_blocked": ("CHALLENGE_BLOCKED", "被 Cloudflare 人机校验拦截，请更换干净代理或切换「无痕 Chrome」模式"),
@@ -116,6 +116,30 @@ def _timeout(v) -> float:
         return 40.0
 
 
+def _extract_mail_creds(payload: dict) -> tuple[dict | None, str]:
+    raw = payload.get("mail_creds")
+    if not isinstance(raw, dict):
+        return None, ""
+    client_id = str(raw.get("client_id") or raw.get("clientId") or "").strip()
+    refresh_token = str(raw.get("refresh_token") or raw.get("refreshToken") or "").strip()
+    if not client_id or not refresh_token:
+        return None, ""
+    mc = {
+        "email": str(raw.get("email") or "").strip().lower(),
+        "client_id": client_id,
+        "refresh_token": refresh_token,
+        "mail_server": str(raw.get("mail_server") or raw.get("mailServer") or "").strip(),
+    }
+    return mc, refresh_token
+
+
+def _mail_refresh_update(mail_creds: dict | None, orig_rt: str) -> str:
+    if not isinstance(mail_creds, dict):
+        return ""
+    cur_rt = str(mail_creds.get("refresh_token") or "").strip()
+    return cur_rt if (cur_rt and cur_rt != orig_rt) else ""
+
+
 def _restore_rebind_session(state_file: str, proxy: str, timeout: float):
     from gpt2fa.email_rebind import EmailRebindSession
     from gpt2fa.protocol_login import ProtocolSession
@@ -168,6 +192,7 @@ def cmd_rotate2fa(payload: dict) -> int:
     proxy = str(payload.get("proxy") or "").strip()
     timeout = _timeout(payload.get("timeout", 40))
     logout_all = bool(payload.get("logout_all", True))
+    mail_creds, orig_mail_rt = _extract_mail_creds(payload)
 
     if not email or not password or not totp_secret:
         return _result({"ok": False, "code": "INVALID_INPUT", "message": "纯协议改 2FA 必须提供邮箱、密码和当前 2FA 密钥"})
@@ -184,35 +209,47 @@ def cmd_rotate2fa(payload: dict) -> int:
             log=_log,
             on_enrolled=_pending,
             on_activated=lambda _sec: None,
+            mail_creds=mail_creds,
         )
     except Exception as exc:
         code, msg = _map_error(exc, "ROTATE_FAILED")
-        return _result({"ok": False, "code": code, "message": msg})
+        out = {"ok": False, "code": code, "message": msg}
+        upd_rt = _mail_refresh_update(mail_creds, orig_mail_rt)
+        if upd_rt:
+            out["mail_refresh_token"] = upd_rt
+        return _result(out)
 
     new_secret = str(getattr(outcome, "new_secret", "") or "").strip()
+    upd_rt = _mail_refresh_update(mail_creds, orig_mail_rt)
     if not getattr(outcome, "ok", False) or not new_secret:
         raw_code = str(getattr(outcome, "error_code", "") or "ROTATE_FAILED")
         raw_msg = str(getattr(outcome, "error", "") or "2FA 更换失败")
         code, hint = _map_error(_CodeErr(raw_code), "ROTATE_FAILED")
         message = hint if (not raw_msg or raw_msg == raw_code or raw_msg == hint) else f"{hint}（{raw_msg}）"
-        return _result({
+        out = {
             "ok": False,
             "code": code,
             "message": message,
             "new_secret": new_secret,
-        })
+        }
+        if upd_rt:
+            out["mail_refresh_token"] = upd_rt
+        return _result(out)
 
     plan_info = getattr(outcome, "plan", {}) or {}
     plan_type = str(plan_info.get("primary_plan") or plan_info.get("planType") or "")
     logged_out = int(getattr(outcome, "logged_out_devices", 0) or 0)
     _log("纯协议 2FA 更换成功")
-    return _result({
+    out = {
         "ok": True,
         "email": email,
         "new_secret": new_secret,
         "plan_type": plan_type,
         "logged_out_devices": logged_out,
-    })
+    }
+    if upd_rt:
+        out["mail_refresh_token"] = upd_rt
+    return _result(out)
 
 
 def cmd_rebind_begin(payload: dict) -> int:
@@ -225,6 +262,7 @@ def cmd_rebind_begin(payload: dict) -> int:
     proxy = str(payload.get("proxy") or "").strip()
     timeout = _timeout(payload.get("timeout", 40))
     state_file = str(payload.get("state_file") or "").strip()
+    mail_creds, orig_mail_rt = _extract_mail_creds(payload)
 
     if not old_email or not password or not totp_secret or not new_email or not state_file:
         return _result({"ok": False, "code": "INVALID_INPUT", "message": "纯协议换绑缺少必要参数"})
@@ -238,10 +276,15 @@ def cmd_rebind_begin(payload: dict) -> int:
             proxy=proxy,
             timeout=timeout,
             log=_log,
+            mail_creds=mail_creds,
         )
     except Exception as exc:
         code, msg = _map_error(exc, "REBIND_FAILED")
-        return _result({"ok": False, "code": code, "message": msg})
+        out = {"ok": False, "code": code, "message": msg}
+        upd_rt = _mail_refresh_update(mail_creds, orig_mail_rt)
+        if upd_rt:
+            out["mail_refresh_token"] = upd_rt
+        return _result(out)
 
     state = {
         "version": 1,
@@ -256,7 +299,11 @@ def cmd_rebind_begin(payload: dict) -> int:
     p = Path(state_file)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    return _result({"ok": True, "old_email": session.old_email, "new_email": session.new_email, "state_file": state_file})
+    out = {"ok": True, "old_email": session.old_email, "new_email": session.new_email, "state_file": state_file}
+    upd_rt = _mail_refresh_update(mail_creds, orig_mail_rt)
+    if upd_rt:
+        out["mail_refresh_token"] = upd_rt
+    return _result(out)
 
 
 def cmd_rebind_resend(payload: dict) -> int:
@@ -547,6 +594,7 @@ def cmd_probe_alive(payload: dict) -> int:
         return _result({"ok": True, "status": "error", "source": "relogin", "message": "缺少密码或 2FA 密钥，无法重登测活"})
 
     _log("缓存不可用，按设置执行协议重登测活")
+    mail_creds, orig_mail_rt = _extract_mail_creds(payload)
     try:
         ps = ProtocolSession(proxy=proxy, timeout=timeout, log=_log)
         lr = login_with_password(
@@ -557,11 +605,12 @@ def cmd_probe_alive(payload: dict) -> int:
             timeout=timeout,
             log=_log,
             session=ps,
+            mail_creds=mail_creds,
         )
         new_at = str((lr.session or {}).get("accessToken") or "").strip()
         new_st = str(lr.session_token or "").strip()
         plan_type, active_until = _probe_with_access(ps, new_at, new_st)
-        return _result({
+        out = {
             "ok": True,
             "status": "alive",
             "source": "relogin",
@@ -570,10 +619,18 @@ def cmd_probe_alive(payload: dict) -> int:
             "active_until": active_until,
             "access_token": new_at,
             "session_token": new_st,
-        })
+        }
+        upd_rt = _mail_refresh_update(mail_creds, orig_mail_rt)
+        if upd_rt:
+            out["mail_refresh_token"] = upd_rt
+        return _result(out)
     except Exception as exc:
         st, msg = _classify_probe_error(exc)
-        return _result({"ok": True, "status": st, "source": "relogin", "message": msg})
+        out = {"ok": True, "status": st, "source": "relogin", "message": msg}
+        upd_rt = _mail_refresh_update(mail_creds, orig_mail_rt)
+        if upd_rt:
+            out["mail_refresh_token"] = upd_rt
+        return _result(out)
 
 
 def cmd_oauth_codex(payload: dict) -> int:
@@ -611,6 +668,7 @@ def cmd_oauth_codex(payload: dict) -> int:
     if not email or not password or not totp_secret:
         return _result({"ok": False, "code": "INVALID_INPUT", "message": "纯协议 OAuth 导出缺少邮箱、密码或 2FA 密钥"})
 
+    mail_creds, orig_mail_rt = _extract_mail_creds(payload)
     try:
         res = codex_oauth_login(
             email=email,
@@ -619,8 +677,9 @@ def cmd_oauth_codex(payload: dict) -> int:
             proxy=proxy,
             timeout=timeout,
             log=_log,
+            mail_creds=mail_creds,
         )
-        return _result({
+        out = {
             "ok": True,
             "reused": False,
             "tokens": {
@@ -631,10 +690,18 @@ def cmd_oauth_codex(payload: dict) -> int:
                 "email": str(res.get("email") or email),
                 "plan_type": str(res.get("plan") or ""),
             },
-        })
+        }
+        upd_rt = _mail_refresh_update(mail_creds, orig_mail_rt)
+        if upd_rt:
+            out["mail_refresh_token"] = upd_rt
+        return _result(out)
     except Exception as exc:
         code, msg = _map_error(exc, "OAUTH_FAILED")
-        return _result({"ok": False, "code": code, "message": msg})
+        out = {"ok": False, "code": code, "message": msg}
+        upd_rt = _mail_refresh_update(mail_creds, orig_mail_rt)
+        if upd_rt:
+            out["mail_refresh_token"] = upd_rt
+        return _result(out)
 
 
 COMMANDS = {

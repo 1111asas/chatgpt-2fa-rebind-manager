@@ -19,6 +19,7 @@ const store = require('./lib/store');
 const sub2apiConv = require('./lib/sub2api');
 const oauthLib = require('./lib/oauth');
 const { parseAccountLines } = require('./lib/parse');
+const updater = require('./lib/updater');
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = '127.0.0.1';
@@ -499,8 +500,99 @@ async function handleSettingsSave(req, res) {
     protocolSlots: b.protocolSlots !== undefined ? b.protocolSlots : undefined,
     protocolTimeoutSec: b.protocolTimeoutSec !== undefined ? b.protocolTimeoutSec : undefined,
     protocolPython: b.protocolPython !== undefined ? String(b.protocolPython).trim() : undefined,
+    autoCheckUpdate: b.autoCheckUpdate !== undefined ? !!b.autoCheckUpdate : undefined,
+    ignoredUpdateSha: b.ignoredUpdateSha !== undefined ? String(b.ignoredUpdateSha || '').trim() : undefined,
   });
   json(res, 200, { ok: true, settings: cur });
+}
+
+// ---------------- 自动检测更新 ----------------
+
+let UPDATING = false;
+
+function hasAnyRunningTask() {
+  return !!(
+    UPDATING ||
+    ['phase1', 'codex', 'rebind_running'].includes(S.phase) ||
+    S.codexBusy ||
+    Q.running ||
+    (Q.workers && Q.workers.length > 0) ||
+    REBIND_Q.running ||
+    (REBIND_Q.workers && REBIND_Q.workers.length > 0) ||
+    EXPORT.running ||
+    ALIVE.running
+  );
+}
+
+async function handleUpdateStatus(req, res, u) {
+  const force = u && u.query && (u.query.force === '1' || u.query.force === 'true');
+  const info = await updater.checkForUpdate({ force });
+  const st = store.loadSettings();
+  const ignored = !!(
+    info.remoteFullSha &&
+    st.ignoredUpdateSha &&
+    (st.ignoredUpdateSha === info.remoteFullSha || st.ignoredUpdateSha === info.remoteSha)
+  );
+  json(res, 200, {
+    ...info,
+    autoCheckUpdate: st.autoCheckUpdate,
+    ignored,
+    shouldPrompt: !!(info.ok && info.hasUpdate && !ignored),
+  });
+}
+
+async function handleUpdateDismiss(req, res) {
+  const b = await readBody(req);
+  const sha = String(b.sha || '').trim();
+  store.saveSettings({ ignoredUpdateSha: sha });
+  json(res, 200, { ok: true, ignoredUpdateSha: sha });
+}
+
+async function handleUpdateApply(req, res) {
+  if (hasAnyRunningTask()) {
+    return json(res, 409, { error: '当前有任务正在运行，请先等待结束或取消后再更新。' });
+  }
+  const b = await readBody(req);
+  UPDATING = true;
+  let r;
+  try {
+    r = await updater.applyUpdate({ onLog: (m) => pushLog('[更新] ' + m) });
+  } finally {
+    UPDATING = false;
+  }
+  if (!r.ok) {
+    return json(res, 400, { ok: false, error: r.message, code: r.code, repoUrl: r.repoUrl || '' });
+  }
+  store.saveSettings({ ignoredUpdateSha: '' });
+  const wantRestart = b.restart !== false && r.updated;
+  json(res, 200, { ...r, restarting: wantRestart });
+  if (wantRestart) {
+    setTimeout(() => {
+      let spawned = false;
+      const doRestart = () => {
+        if (spawned) return;
+        spawned = true;
+        try {
+          const child = require('child_process').spawn(
+            process.execPath,
+            ['--use-env-proxy', path.join(__dirname, 'server.js')],
+            {
+              cwd: __dirname,
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: true,
+              env: { ...process.env, NOAUTO: '1' },
+            }
+          );
+          child.unref();
+        } catch {}
+        process.exit(0);
+      };
+      try { if (typeof server.closeAllConnections === 'function') server.closeAllConnections(); } catch {}
+      try { server.close(doRestart); } catch { doRestart(); }
+      setTimeout(doRestart, 2000).unref();
+    }, 250);
+  }
 }
 
 // ---------------- 单账号 ----------------
@@ -564,6 +656,7 @@ async function handleStart(req, res) {
           proxy,
           timeoutSec: st.protocolTimeoutSec,
           logoutAll: true,
+          mailCreds: mailCredForProtocol(email),
           pythonPath: st.protocolPython,
           onLog: (m) => pushLog('[纯协议] ' + m),
           onPendingSecret: (sec) => {
@@ -572,6 +665,7 @@ async function handleStart(req, res) {
           },
           onSpawn: trackProc,
         });
+        if (r && r.mail_refresh_token) saveRotatedMailToken(email, r.mail_refresh_token);
         if (!r.ok || !r.new_secret) {
           throw new Error(r.message || '纯协议改 2FA 失败');
         }
@@ -695,6 +789,7 @@ function startQueueWorker(item) {
           proxy,
           timeoutSec: st.protocolTimeoutSec,
           logoutAll: true,
+          mailCreds: mailCredForProtocol(item.email),
           pythonPath: st.protocolPython,
           onLog: (m) => pushLog('[纯协议槽位' + slot + '] ' + m),
           onPendingSecret: (sec) => {
@@ -702,6 +797,7 @@ function startQueueWorker(item) {
           },
           onSpawn: trackProc,
         });
+        if (r && r.mail_refresh_token) saveRotatedMailToken(item.email, r.mail_refresh_token);
         if (!Q.workers.includes(w)) return;
         if (!r.ok || !r.new_secret) throw new Error(r.message || '纯协议改 2FA 失败');
         const newSecret = totp.normalizeSecret(r.new_secret);
@@ -864,12 +960,30 @@ async function handleQueueRemove(req, res) {
 
 // ---------------- 账号仓库 ----------------
 
+function mailCredForProtocol(email) {
+  const mc = store.getMailCred(email);
+  if (!mc) return null;
+  return {
+    email: mc.email || String(email || '').trim().toLowerCase(),
+    client_id: mc.clientId,
+    refresh_token: mc.refreshToken,
+    mail_server: mc.mailServer || mailOtp.DEFAULT_MAIL_SERVER,
+  };
+}
+
+function saveRotatedMailToken(email, newRt) {
+  const rt = String(newRt || '').trim();
+  if (!email || !rt) return;
+  try { store.saveMailCred(email, { refreshToken: rt }); } catch {}
+}
+
 function vaultSnapshot() {
   const rebindHist = store.loadRebindHistory();
   return {
     accounts: store.list().map((a) => {
       const emailHistory = store.buildEmailHistory(a, rebindHist);
       const tMeta = store.tokenMeta(a.email);
+      const mMeta = store.mailCredMeta(a.email);
       return {
         email: a.email, password: a.password || '', secret: a.secret || '',
         otpauth: a.otpauth || '', createdAt: a.createdAt || '', updatedAt: a.updatedAt || '',
@@ -890,6 +1004,8 @@ function vaultSnapshot() {
         cachedTokenKind: tMeta.cachedTokenKind,
         cachedTokenAt: tMeta.cachedTokenAt,
         accessValid: tMeta.accessValid,
+        hasMailCred: mMeta.hasMailCred,
+        mailCredAt: mMeta.mailCredAt,
       };
     }),
   };
@@ -913,6 +1029,87 @@ async function handleVaultCategory(req, res) {
   if (!emails.length) return json(res, 400, { error: '请选择至少一个账号' });
   const count = store.batchSetCategory(emails, String(b.category || ''));
   json(res, 200, { ok: true, count, category: String(b.category || '').trim().slice(0, 32) });
+}
+
+async function handleVaultMailCredsImport(req, res) {
+  const b = await readBody(req);
+  const rawText = String(b.text || '');
+  const onlyExisting = b.onlyExisting !== undefined ? !!b.onlyExisting : true;
+  const mailServer = String(b.mailServer || '').trim() || mailOtp.DEFAULT_MAIL_SERVER;
+  const lines = rawText.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+  if (!lines.length) return json(res, 400, { error: '请粘贴至少一行邮箱接码凭证' });
+
+  const vaultSet = new Set(store.list().map((a) => String(a.email || '').trim().toLowerCase()).filter(Boolean));
+  let matched = 0;
+  let savedExtra = 0;
+  let skippedUnmatched = 0;
+  const errors = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const parsed = mailOtp.parseNewMailInput(lines[i]);
+    if (!parsed || !parsed.hasAutoToken) {
+      errors.push(`第 ${i + 1} 行：未识别到有效 clientId + refreshToken`);
+      continue;
+    }
+    const inVault = vaultSet.has(parsed.email);
+    if (onlyExisting && !inVault) {
+      skippedUnmatched++;
+      continue;
+    }
+    const savedRec = store.saveMailCred(parsed.email, {
+      clientId: parsed.clientId,
+      refreshToken: parsed.refreshToken,
+      mailPassword: parsed.mailPassword || '',
+      mailServer,
+    });
+    if (!savedRec) {
+      errors.push(`第 ${i + 1} 行：保存失败（${parsed.email}）`);
+      continue;
+    }
+    if (inVault) matched++;
+    else savedExtra++;
+  }
+
+  const saved = matched + savedExtra;
+  pushLog(`导入邮箱收件凭证：保存 ${saved} 条（匹配仓库 ${matched}` + (savedExtra ? ` · 额外保存 ${savedExtra}` : '') + (skippedUnmatched ? ` · 跳过未入库 ${skippedUnmatched}` : '') + (errors.length ? ` · 异常 ${errors.length}` : '') + '）');
+  json(res, 200, { ok: true, saved, matched, savedExtra, skippedUnmatched, errors });
+}
+
+async function handleVaultMailCredsSet(req, res) {
+  const b = await readBody(req);
+  const email = String(b.email || '').trim();
+  if (!email || !isValidEmail(email)) return json(res, 400, { error: '缺少有效邮箱' });
+  if (b.clear) {
+    store.clearMailCred(email);
+    pushLog(`已清除邮箱收件凭证：${email}`);
+    return json(res, 200, { ok: true, cleared: true, hasMailCred: false });
+  }
+  const mailServer = String(b.mailServer || '').trim() || mailOtp.DEFAULT_MAIL_SERVER;
+  let clientId = String(b.clientId || '').trim();
+  let refreshToken = String(b.refreshToken || '').trim();
+  let mailPassword = b.mailPassword !== undefined ? String(b.mailPassword || '') : undefined;
+
+  const raw = String(b.raw || '').trim();
+  if (raw) {
+    const parsed = mailOtp.parseNewMailInput(raw);
+    if (!parsed || !parsed.hasAutoToken) {
+      return json(res, 400, { error: '格式不正确：请输入 邮箱----clientId----refreshToken 或 邮箱----邮箱密码----clientId----refreshToken' });
+    }
+    if (parsed.email !== email.toLowerCase()) {
+      return json(res, 400, { error: `接码串中的邮箱（${parsed.email}）与当前账号（${email}）不一致` });
+    }
+    clientId = parsed.clientId;
+    refreshToken = parsed.refreshToken;
+    mailPassword = parsed.mailPassword || '';
+  }
+
+  if (!clientId || !refreshToken) {
+    return json(res, 400, { error: '缺少 clientId 或 refreshToken' });
+  }
+  const savedRec = store.saveMailCred(email, { clientId, refreshToken, mailPassword, mailServer });
+  if (!savedRec) return json(res, 400, { error: '保存邮箱收件凭证失败' });
+  pushLog(`已保存邮箱收件凭证：${email}`);
+  json(res, 200, { ok: true, hasMailCred: true, mailCredAt: savedRec.updatedAt });
 }
 
 async function handleVaultCheckAlive(req, res) {
@@ -975,11 +1172,13 @@ async function handleVaultCheckAlive(req, res) {
               sessionToken: cached.sessionToken || '',
               refreshToken: cached.refreshToken || '',
               allowLogin,
+              mailCreds: allowLogin ? mailCredForProtocol(acc.email) : null,
               proxy,
               timeoutSec: st.protocolTimeoutSec,
               pythonPath: st.protocolPython,
               onSpawn: trackProc,
             });
+            if (r && r.mail_refresh_token) saveRotatedMailToken(acc.email, r.mail_refresh_token);
             if (ALIVE.cancel) return;
             const status = r.status || (r.ok ? 'error' : 'error');
             const message = r.message || (r.ok ? '' : '测活失败');
@@ -1559,7 +1758,7 @@ async function runExportPool(emails, mode, split, opts = {}) {
       let lastErr = '';
       for (let attempt = 1; attempt <= 2; attempt++) {
         if (EXPORT.cancel) return;
-        const ctl = { attempts: new Map(), cancelled: false, codeProvider: { getCode: async () => await totp.freshCode(account.secret) }, log: (m) => sub2Event('   ' + m), step: () => {} };
+        const ctl = { attempts: new Map(), cancelled: false, failFastOnMissingMailCred: true, codeProvider: { getCode: async () => await totp.freshCode(account.secret) }, log: (m) => sub2Event('   ' + m), step: () => {} };
         EXPORT_CTLS.add(ctl);
         try {
           let acc, planInfo, exp = 0, hasRefresh = false;
@@ -1567,9 +1766,11 @@ async function runExportPool(emails, mode, split, opts = {}) {
             sub2Event('▶ ' + target + '：纯协议 Codex OAuth 授权（第 ' + attempt + ' 次）…');
             const pr = await protocolLib.protocolOAuthCodex({
               email: target, password: account.password, totpSecret: account.secret,
+              mailCreds: mailCredForProtocol(target),
               proxy, timeoutSec: st.protocolTimeoutSec, pythonPath: st.protocolPython,
               onLog: (m) => sub2Event('   [纯协议] ' + m), onSpawn: trackProc,
             });
+            if (pr && pr.mail_refresh_token) saveRotatedMailToken(target, pr.mail_refresh_token);
             if (EXPORT.cancel) return;
             if (!pr.ok || !pr.tokens || !pr.tokens.access_token) throw new Error(pr.message || '纯协议 OAuth 失败');
             const tk = pr.tokens;
@@ -1901,6 +2102,19 @@ async function completeRebindAfterVerify(oldEmail, newEmail, protoResult = null)
     pushLog('邮箱换绑完成 ✅ ' + oldEmail + ' → ' + newEmail);
   }
 
+  if (S._rebindMailCreds && S._rebindMailCreds.clientId && S._rebindMailCreds.refreshToken) {
+    try {
+      store.saveMailCred(newEmail, {
+        clientId: S._rebindMailCreds.clientId,
+        refreshToken: S._rebindMailCreds.refreshToken,
+        mailPassword: S._rebindMailCreds.mailPassword || '',
+        mailServer: S.rebind.mailServer || mailOtp.DEFAULT_MAIL_SERVER,
+      });
+      pushLog('已保存新邮箱收件凭证到本机（登录触发邮箱验证时可自动接码）');
+    } catch (e) {
+      pushLog('[warn] 保存新邮箱收件凭证失败：' + e.message);
+    }
+  }
   S._rebindMailCreds = null;
   try {
     store.appendRebindHistory({ oldEmail, newEmail, changed2fa, newSecretPresent: !!newSecret, engine });
@@ -2146,10 +2360,12 @@ async function handleRebindBegin(req, res) {
           proxy,
           timeoutSec: st.protocolTimeoutSec,
           stateFile: S._rebindProtoStateFile,
+          mailCreds: mailCredForProtocol(email),
           pythonPath: st.protocolPython,
           onLog: (m) => pushLog('[纯协议] ' + m),
           onSpawn: trackProc,
         });
+        if (r && r.mail_refresh_token) saveRotatedMailToken(email, r.mail_refresh_token);
         if (!r.ok) throw new Error(r.message || '纯协议换绑启动失败');
         if (S.phase === 'cancelled') { unlinkQuiet(S._rebindProtoStateFile); S._rebindProtoStateFile = ''; return; }
       } else {
@@ -2401,10 +2617,12 @@ function startRebindBatchWorker(item, slot) {
           proxy,
           timeoutSec: st.protocolTimeoutSec,
           stateFile: w.protoStateFile,
+          mailCreds: mailCredForProtocol(item.email),
           pythonPath: st.protocolPython,
           onLog: (m) => pushLog(`[换绑${slot}] ${m}`),
           onSpawn: trackProc,
         });
+        if (beginRes && beginRes.mail_refresh_token) saveRotatedMailToken(item.email, beginRes.mail_refresh_token);
         if (!REBIND_Q.workers.includes(w)) return;
         if (!beginRes.ok) throw new Error(beginRes.message || '纯协议登录发码失败');
 
@@ -2450,6 +2668,16 @@ function startRebindBatchWorker(item, slot) {
           store.renameEmail(item.email, item.newEmail, { password: item.password, secret: item.secret || undefined, engine: 'protocol' });
         } catch (e) {
           pushLog(`[换绑${slot}] [warn] 更新仓库失败：${e.message}`);
+        }
+        if (item.clientId && item.refreshToken) {
+          try {
+            store.saveMailCred(item.newEmail, {
+              clientId: item.clientId,
+              refreshToken: item.refreshToken,
+              mailPassword: item.mailPassword || '',
+              mailServer: mailOtp.DEFAULT_MAIL_SERVER,
+            });
+          } catch {}
         }
         let changed2fa = false;
         let newSecret = '';
@@ -2518,6 +2746,16 @@ function startRebindBatchWorker(item, slot) {
         store.renameEmail(item.email, item.newEmail, { password: item.password, secret: item.secret || undefined, engine: 'chrome' });
       } catch (e) {
         pushLog(`[换绑${slot}] [warn] 更新仓库失败：${e.message}`);
+      }
+      if (item.clientId && item.refreshToken) {
+        try {
+          store.saveMailCred(item.newEmail, {
+            clientId: item.clientId,
+            refreshToken: item.refreshToken,
+            mailPassword: item.mailPassword || '',
+            mailServer: mailOtp.DEFAULT_MAIL_SERVER,
+          });
+        } catch {}
       }
 
       let changed2fa = false;
@@ -2761,6 +2999,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && u.pathname === '/api/vault/delete') return await handleVaultDelete(req, res);
     if (req.method === 'POST' && u.pathname === '/api/vault/meta') return await handleVaultMeta(req, res);
     if (req.method === 'POST' && u.pathname === '/api/vault/category') return await handleVaultCategory(req, res);
+    if (req.method === 'POST' && u.pathname === '/api/vault/mail-creds/import') return await handleVaultMailCredsImport(req, res);
+    if (req.method === 'POST' && u.pathname === '/api/vault/mail-creds/set') return await handleVaultMailCredsSet(req, res);
     if (req.method === 'POST' && u.pathname === '/api/vault/check-alive') return await handleVaultCheckAlive(req, res);
     if (req.method === 'POST' && u.pathname === '/api/vault/check-alive/stop') return await handleVaultCheckAliveStop(req, res);
     if (req.method === 'POST' && u.pathname === '/api/sub2api/export') return await handleSub2Export(req, res);
@@ -2771,6 +3011,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && u.pathname === '/api/sub2api/clear') return await handleSub2ClearFile(req, res, u);
     if (req.method === 'GET' && u.pathname === '/api/settings') return json(res, 200, settingsSnapshot());
     if (req.method === 'POST' && u.pathname === '/api/settings') return await handleSettingsSave(req, res);
+    if (req.method === 'GET' && u.pathname === '/api/update/status') return await handleUpdateStatus(req, res, u);
+    if (req.method === 'POST' && u.pathname === '/api/update/dismiss') return await handleUpdateDismiss(req, res);
+    if (req.method === 'POST' && u.pathname === '/api/update/apply') return await handleUpdateApply(req, res);
     if (req.method === 'GET' && u.pathname === '/api/preview-totp') {
       try { return json(res, 200, { code: totp.generate(totp.normalizeSecret(String(u.query.secret || ''))), remaining: totp.remaining() }); }
       catch (e) { return json(res, 400, { error: e.message }); }
@@ -2793,6 +3036,19 @@ server.listen(PORT, HOST, () => {
   if (process.env.NOAUTO !== '1' && process.platform === 'win32') {
     try {
       require('child_process').spawn('cmd', ['/c', 'start', '', address], { detached: true, stdio: 'ignore' }).unref();
+    } catch {}
+  }
+  if (process.env.DISABLE_UPDATE_CHECK !== '1') {
+    try {
+      if (store.loadSettings().autoCheckUpdate) {
+        setTimeout(() => {
+          updater.checkForUpdate().then((r) => {
+            if (r && r.ok && r.hasUpdate) {
+              console.log(`[更新提示] 发现新版本 ${r.remoteVersion ? 'v' + r.remoteVersion : r.remoteSha}（当前 v${r.localVersion}${r.localSha ? '/' + r.localSha : ''}），可在网页端确认一键更新。`);
+            }
+          }).catch(() => {});
+        }, 2000).unref();
+      }
     } catch {}
   }
 });

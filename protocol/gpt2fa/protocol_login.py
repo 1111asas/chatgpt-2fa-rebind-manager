@@ -34,6 +34,7 @@ from .fingerprint import IMPERSONATE, build_profile, validate_profile
 from .sentinel import (
     DEFAULT_SENTINEL_SV,
     FLOW_AUTHORIZE_CONTINUE,
+    FLOW_EMAIL_OTP_VALIDATE,
     FLOW_MFA_VERIFY,
     FLOW_PASSWORD_VERIFY,
     SENTINEL_REQ_URL,
@@ -58,6 +59,8 @@ CALLBACK_PATH = "/api/auth/callback/openai"
 
 AUTHORIZE_CONTINUE_URL = f"{AUTH_ORIGIN}/api/accounts/authorize/continue"
 PASSWORD_VERIFY_URL = f"{AUTH_ORIGIN}/api/accounts/password/verify"
+EMAIL_OTP_SEND_URL = f"{AUTH_ORIGIN}/api/accounts/email-otp/send"
+EMAIL_OTP_VALIDATE_URL = f"{AUTH_ORIGIN}/api/accounts/email-otp/validate"
 MFA_ISSUE_CHALLENGE_URL = f"{AUTH_ORIGIN}/api/accounts/mfa/issue_challenge"
 MFA_VERIFY_URL = f"{AUTH_ORIGIN}/api/accounts/mfa/verify"
 WORKSPACE_SELECT_URL = f"{AUTH_ORIGIN}/api/accounts/workspace/select"
@@ -67,6 +70,7 @@ AUTH_SESSION_COOKIE_NAME = "oai-client-auth-session"
 
 LOGIN_PAGE_URL = f"{AUTH_ORIGIN}/log-in"
 PASSWORD_PAGE_URL = f"{AUTH_ORIGIN}/log-in/password"
+EMAIL_VERIFICATION_PAGE_URL = f"{AUTH_ORIGIN}/email-verification"
 MFA_PAGE_URL = f"{AUTH_ORIGIN}/mfa"
 
 _PASSKEY_CLIENT_CAPABILITIES = "11111"
@@ -643,15 +647,167 @@ def _with_authorize_context(authorize_url: str, *, device_id: str, logging_id: s
     return urlunparse(parsed._replace(query=query))
 
 
-def follow_to_callback(ps: ProtocolSession, url: str, *, log: Callable[[str], None] | None = None) -> str:
+def _normalize_mail_creds(mail_creds: dict[str, Any] | None) -> dict[str, str] | None:
+    if not isinstance(mail_creds, dict):
+        return None
+    client_id = str(mail_creds.get("client_id") or mail_creds.get("clientId") or "").strip()
+    refresh_token = str(mail_creds.get("refresh_token") or mail_creds.get("refreshToken") or "").strip()
+    if not client_id or not refresh_token:
+        return None
+    return mail_creds
+
+
+def _complete_email_otp(
+    ps: ProtocolSession,
+    *,
+    email: str,
+    mail_creds: dict[str, Any] | None,
+    referer: str = EMAIL_VERIFICATION_PAGE_URL,
+    since_ts: float = 0.0,
+    log: Callable[[str], None] | None = None,
+    cancel_event: Any = None,
+) -> dict[str, Any]:
+    """Pull 6-digit email OTP from saved mailbox creds and submit email-otp/validate."""
+    from .email_rebind import wait_for_mail_code
+
+    emit = log or ps.log
+    mc = _normalize_mail_creds(mail_creds)
+    if mc is None:
+        raise ProtocolError(
+            "该账号要求邮箱验证码，且本机未保存该邮箱收件凭证（请在账号仓库导入后重试）",
+            code="email_verification_required",
+            retryable=False,
+        )
+
+    mail_email = str(mc.get("email") or email or "").strip().lower()
+    client_id = str(mc.get("client_id") or mc.get("clientId") or "").strip()
+    refresh_token = str(mc.get("refresh_token") or mc.get("refreshToken") or "").strip()
+    mail_server = str(mc.get("mail_server") or mc.get("mailServer") or "").strip()
+    used_codes: set[str] = set()
+    anchor_ts = float(since_ts or time.time())
+
+    for attempt in range(1, 3):
+        if attempt >= 2:
+            emit("邮箱验证码未通过，尝试重新发送并拉取新验证码…")
+            try:
+                ps.post_auth_json(
+                    EMAIL_OTP_SEND_URL,
+                    {},
+                    referer=referer,
+                    flow=None,
+                    step="email-otp/send",
+                )
+                anchor_ts = time.time()
+            except Exception as exc:
+                emit(f"email-otp/send 跳过: {exc}")
+
+        emit(f"检测到邮箱验证码验证（{mail_email}），正在自动拉取邮箱验证码（第 {attempt} 次）…")
+        code, new_rt, err = wait_for_mail_code(
+            mail_email,
+            client_id,
+            refresh_token,
+            max_wait=120.0,
+            poll=5.0,
+            since_ts=anchor_ts,
+            mail_server=mail_server,
+            exclude_codes=used_codes,
+            cancel_event=cancel_event,
+            log=emit,
+        )
+        if new_rt and new_rt != refresh_token:
+            refresh_token = new_rt
+            mc["refresh_token"] = new_rt
+            if "refreshToken" in mc:
+                mc["refreshToken"] = new_rt
+        if not code:
+            raise ProtocolError(
+                f"自动拉取邮箱验证码失败：{err or '超时未收到验证码'}",
+                code="email_verification_required",
+                retryable=False,
+            )
+        used_codes.add(code.strip().upper())
+
+        try:
+            resp = ps.post_auth_json(
+                EMAIL_OTP_VALIDATE_URL,
+                {"code": code},
+                referer=referer,
+                flow=None,
+                step="email-otp/validate",
+            )
+            emit("邮箱验证码校验通过")
+            return _json_of(resp)
+        except ProtocolError as exc:
+            err_low = f"{exc.code} {exc}".lower()
+            need_sentinel = (
+                "sentinel" in err_low
+                or "403" in err_low
+                or "forbidden" in err_low
+                or exc.code in {"http_403", "sentinel_required"}
+            )
+            if need_sentinel:
+                emit("email-otp/validate 需要 Sentinel 校验，携带 Token 重试…")
+                try:
+                    resp = ps.post_auth_json(
+                        EMAIL_OTP_VALIDATE_URL,
+                        {"code": code},
+                        referer=referer,
+                        flow=FLOW_EMAIL_OTP_VALIDATE,
+                        step="email-otp/validate",
+                    )
+                    emit("邮箱验证码校验通过")
+                    return _json_of(resp)
+                except ProtocolError as exc2:
+                    exc = exc2
+                    err_low = f"{exc.code} {exc}".lower()
+            is_bad_code = any(k in err_low for k in ("invalid", "expired", "incorrect", "wrong", "code", "400", "401"))
+            if attempt == 1 and is_bad_code:
+                emit(f"邮箱验证码未通过（{exc.code}），准备重发并重试…")
+                continue
+            raise
+
+    raise ProtocolError("邮箱验证码校验未通过", code="email_verification_required", retryable=False)
+
+
+def follow_to_callback(
+    ps: ProtocolSession,
+    url: str,
+    *,
+    log: Callable[[str], None] | None = None,
+    email: str = "",
+    mail_creds: dict[str, Any] | None = None,
+    since_ts: float = 0.0,
+    cancel_event: Any = None,
+) -> str:
     """Hop through redirects until the NextAuth callback URL is reached."""
     emit = log or ps.log
     current = _resolve(url, AUTH_ORIGIN)
+    otp_done = False
     for hop in range(_MAX_REDIRECTS):
         ps._check_cancel()
         if CALLBACK_PATH in current and current.startswith(CHATGPT_ORIGIN):
             return current
-        host = urlparse(current).netloc.lower()
+        cur_parsed = urlparse(current)
+        if not otp_done and (
+            "/email-verification" in (cur_parsed.path or "").lower()
+            or flow_page_type({"url": current}) == "email_otp_verification"
+        ):
+            otp_done = True
+            otp_payload = _complete_email_otp(
+                ps,
+                email=email,
+                mail_creds=mail_creds,
+                referer=current,
+                since_ts=since_ts,
+                log=emit,
+                cancel_event=cancel_event,
+            )
+            otp_payload = _select_workspace_if_needed(ps, otp_payload, log=emit)
+            nxt = next_hop_url(otp_payload)
+            if nxt:
+                current = _resolve(nxt, AUTH_ORIGIN)
+                continue
+        host = cur_parsed.netloc.lower()
         headers = ps.navigate_headers(referer=f"{CHATGPT_ORIGIN}/", same_origin=host.endswith("auth.openai.com"))
         resp = ps.get(current, headers=headers, allow_redirects=False)
         status = int(getattr(resp, "status_code", 0) or 0)
@@ -660,7 +816,7 @@ def follow_to_callback(ps: ProtocolSession, url: str, *, log: Callable[[str], No
             location = str(resp.headers.get("location") or resp.headers.get("Location") or "")
         except Exception:
             location = ""
-        emit(f"回调跟随 hop={hop} status={status} 落点={urlparse(current).path}")
+        emit(f"回调跟随 hop={hop} status={status} 落点={cur_parsed.path}")
         if location:
             nxt = _resolve(location, AUTH_ORIGIN)
             if CALLBACK_PATH in nxt:
@@ -670,8 +826,24 @@ def follow_to_callback(ps: ProtocolSession, url: str, *, log: Callable[[str], No
         if status in (200, 201, 204):
             # A 200 without redirect means the flow stopped at an HTML page.
             page_type = flow_page_type({"url": current})
+            if not otp_done and page_type == "email_otp_verification":
+                otp_done = True
+                otp_payload = _complete_email_otp(
+                    ps,
+                    email=email,
+                    mail_creds=mail_creds,
+                    referer=current,
+                    since_ts=since_ts,
+                    log=emit,
+                    cancel_event=cancel_event,
+                )
+                otp_payload = _select_workspace_if_needed(ps, otp_payload, log=emit)
+                nxt = next_hop_url(otp_payload)
+                if nxt:
+                    current = _resolve(nxt, AUTH_ORIGIN)
+                    continue
             raise ProtocolError(
-                f"回调跟随中断：{page_type or urlparse(current).path} 未继续跳转",
+                f"回调跟随中断：{page_type or cur_parsed.path} 未继续跳转",
                 code="callback_interrupted",
                 retryable=False,
             )
@@ -968,9 +1140,11 @@ def login_with_password(
     log: Callable[[str], None] | None = None,
     cancel_event: Any = None,
     session: ProtocolSession | None = None,
+    mail_creds: dict[str, Any] | None = None,
 ) -> ProtocolLoginResult:
     """Run the full protocol login chain and return the web session payload."""
     emit = log or (lambda _m: None)
+    login_started_ts = time.time()
 
     def stage(name: str) -> None:
         if stage_cb:
@@ -1058,32 +1232,68 @@ def login_with_password(
     emit(f"邮箱已提交，下一步={page_type or 'unknown'}")
     if page_type in {"add_phone", "add_phone_required"}:
         raise ProtocolError("该账号要求手机号验证，协议通道无法完成", code="phone_required", retryable=False)
+    used_email_otp_only = False
+    password_payload: dict[str, Any] = {}
+    password_page = ""
     if page_type == "email_otp_verification" and not _login_methods(email_payload).get("password"):
-        raise ProtocolError(
-            "该账号只提供邮箱验证码登录，未开放密码通道",
-            code="password_flow_unavailable",
-            retryable=False,
-        )
-    if page_type == "email_otp_verification":
+        if _normalize_mail_creds(mail_creds) is not None:
+            stage("邮箱验证码验证")
+            password_payload = _complete_email_otp(
+                ps,
+                email=email,
+                mail_creds=mail_creds,
+                referer=EMAIL_VERIFICATION_PAGE_URL,
+                since_ts=login_started_ts,
+                log=emit,
+                cancel_event=cancel_event,
+            )
+            password_page = flow_page_type(password_payload)
+            used_email_otp_only = True
+            emit(f"邮箱验证码已通过，下一步={password_page or 'unknown'}")
+            if password_page in {"add_phone", "add_phone_required"}:
+                raise ProtocolError("该账号要求手机号验证，协议通道无法完成", code="phone_required", retryable=False)
+        else:
+            raise ProtocolError(
+                "该账号只提供邮箱验证码登录，未开放密码通道",
+                code="password_flow_unavailable",
+                retryable=False,
+            )
+    elif page_type == "email_otp_verification":
         emit("服务端同时提供密码通道，切换到密码页继续")
 
     # 6. Submit the password
-    stage("提交密码")
-    if not str(password or "").strip():
-        raise ProtocolError("登录密码为空", code="password_missing", retryable=False)
-    _ensure_password_page(ps, emit)
-    resp = ps.post_auth_json(
-        PASSWORD_VERIFY_URL,
-        {"password": password},
-        referer=PASSWORD_PAGE_URL,
-        flow=FLOW_PASSWORD_VERIFY,
-        step="password/verify",
-    )
-    password_payload = _json_of(resp)
-    password_page = flow_page_type(password_payload)
-    emit(f"密码已通过，下一步={password_page or 'unknown'}")
-    if password_page in {"add_phone", "add_phone_required"}:
-        raise ProtocolError("该账号要求手机号验证，协议通道无法完成", code="phone_required", retryable=False)
+    if not used_email_otp_only:
+        stage("提交密码")
+        if not str(password or "").strip():
+            raise ProtocolError("登录密码为空", code="password_missing", retryable=False)
+        _ensure_password_page(ps, emit)
+        resp = ps.post_auth_json(
+            PASSWORD_VERIFY_URL,
+            {"password": password},
+            referer=PASSWORD_PAGE_URL,
+            flow=FLOW_PASSWORD_VERIFY,
+            step="password/verify",
+        )
+        password_payload = _json_of(resp)
+        password_page = flow_page_type(password_payload)
+        emit(f"密码已通过，下一步={password_page or 'unknown'}")
+        if password_page in {"add_phone", "add_phone_required"}:
+            raise ProtocolError("该账号要求手机号验证，协议通道无法完成", code="phone_required", retryable=False)
+        if password_page == "email_otp_verification":
+            stage("邮箱验证码验证")
+            password_payload = _complete_email_otp(
+                ps,
+                email=email,
+                mail_creds=mail_creds,
+                referer=EMAIL_VERIFICATION_PAGE_URL,
+                since_ts=login_started_ts,
+                log=emit,
+                cancel_event=cancel_event,
+            )
+            password_page = flow_page_type(password_payload)
+            emit(f"邮箱验证码已通过，下一步={password_page or 'unknown'}")
+            if password_page in {"add_phone", "add_phone_required"}:
+                raise ProtocolError("该账号要求手机号验证，协议通道无法完成", code="phone_required", retryable=False)
 
     # 7. TOTP 2FA
     factor_id = extract_totp_factor_id(password_payload, ps.auth_session_cookie_payload())
@@ -1112,6 +1322,18 @@ def login_with_password(
         )
         verified_payload = _json_of(resp)
         emit(f"2FA 已通过，下一步={flow_page_type(verified_payload) or 'unknown'}")
+        if flow_page_type(verified_payload) == "email_otp_verification":
+            stage("邮箱验证码验证")
+            verified_payload = _complete_email_otp(
+                ps,
+                email=email,
+                mail_creds=mail_creds,
+                referer=EMAIL_VERIFICATION_PAGE_URL,
+                since_ts=login_started_ts,
+                log=emit,
+                cancel_event=cancel_event,
+            )
+            emit(f"邮箱验证码已通过，下一步={flow_page_type(verified_payload) or 'unknown'}")
     elif password_page in {"mfa_challenge", "mfa_verify", "2fa"}:
         raise ProtocolError(
             "服务端要求 2FA，但登录会话没有返回 TOTP factor id",
@@ -1131,7 +1353,15 @@ def login_with_password(
             code="next_hop_missing",
             retryable=False,
         )
-    callback_url = follow_to_callback(ps, hop, log=emit)
+    callback_url = follow_to_callback(
+        ps,
+        hop,
+        log=emit,
+        email=email,
+        mail_creds=mail_creds,
+        since_ts=login_started_ts,
+        cancel_event=cancel_event,
+    )
     emit(f"已命中回调 code={digest(callback_url)}")
 
     # 9. Consume the callback so NextAuth issues the session cookie

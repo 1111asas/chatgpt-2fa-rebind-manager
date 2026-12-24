@@ -32,6 +32,7 @@ DEFAULT_SENTINEL_SV = "20260219f9f6"
 FLOW_AUTHORIZE_CONTINUE = "authorize_continue"
 FLOW_PASSWORD_VERIFY = "password_verify"
 FLOW_MFA_VERIFY = "mfa_verify"
+FLOW_EMAIL_OTP_VALIDATE = "email_otp_validate"
 
 _MAX_POW_ATTEMPTS = 500_000
 

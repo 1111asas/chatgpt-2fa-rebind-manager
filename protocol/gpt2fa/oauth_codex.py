@@ -64,14 +64,46 @@ def _is_callback(url: str) -> bool:
     )
 
 
-def _follow_to_codex_callback(ps, start_url: str, log) -> str:
+def _follow_to_codex_callback(
+    ps,
+    start_url: str,
+    log,
+    *,
+    email: str = "",
+    mail_creds=None,
+    since_ts: float = 0.0,
+) -> str:
     """跟随 auth.openai.com 跳转链直到命中 http://localhost:1455/auth/callback?code=...（不请求本地端口）。"""
-    from gpt2fa.protocol_login import AUTH_ORIGIN, ProtocolError, _resolve
+    from gpt2fa.protocol_login import (
+        AUTH_ORIGIN,
+        ProtocolError,
+        _complete_email_otp,
+        _resolve,
+        _select_workspace_if_needed,
+        next_hop_url,
+    )
 
     url = _resolve(start_url, AUTH_ORIGIN)
+    otp_done = False
     for _ in range(15):
         if _is_callback(url):
             return url
+        hit_path = urlparse(url).path or "/"
+        if not otp_done and hit_path.startswith("/email-verification"):
+            otp_done = True
+            otp_payload = _complete_email_otp(
+                ps,
+                email=email,
+                mail_creds=mail_creds,
+                referer=url,
+                since_ts=since_ts,
+                log=log,
+            )
+            otp_payload = _select_workspace_if_needed(ps, otp_payload, log=log)
+            nxt = next_hop_url(otp_payload)
+            if nxt:
+                url = _resolve(nxt, AUTH_ORIGIN)
+                continue
         resp = ps.get(url, headers=ps.navigate_headers(referer=f"{AUTH_ORIGIN}/", same_origin=True), allow_redirects=False)
         loc = str(resp.headers.get("location") or "").strip()
         if loc:
@@ -114,14 +146,17 @@ def login_codex_oauth_with_password(
     proxy: str = "",
     timeout: float = 40,
     locale: str = "",
+    mail_creds=None,
     stage_cb=None,
     log=None,
 ) -> dict:
     """使用邮箱+密码+2FA 走官方 Codex PKCE OAuth 流程，返回完整令牌。"""
+    import time
     from curl_cffi import requests as cffi_requests
     from gpt2fa.protocol_login import (
         AUTH_ORIGIN,
         AUTHORIZE_CONTINUE_URL,
+        EMAIL_VERIFICATION_PAGE_URL,
         FLOW_AUTHORIZE_CONTINUE,
         FLOW_MFA_VERIFY,
         FLOW_PASSWORD_VERIFY,
@@ -133,10 +168,12 @@ def login_codex_oauth_with_password(
         PASSWORD_VERIFY_URL,
         ProtocolError,
         ProtocolSession,
+        _complete_email_otp,
         _ensure_password_page,
         _follow_authorize,
         _json_of,
         _login_methods,
+        _normalize_mail_creds,
         _safe_totp_code,
         _select_workspace_if_needed,
         extract_totp_factor_id,
@@ -145,6 +182,7 @@ def login_codex_oauth_with_password(
     )
 
     emit_log = log or (lambda _m: None)
+    login_started_ts = time.time()
 
     def stage(name) -> None:
         if stage_cb:
@@ -185,24 +223,56 @@ def login_codex_oauth_with_password(
     page_type = flow_page_type(email_payload) or flow_page_type({"url": landing})
     if page_type in {"add_phone", "add_phone_required"}:
         raise ProtocolError("该账号要求手机号验证，协议通道无法完成", code="phone_required")
+    used_email_otp_only = False
+    password_payload = {}
+    password_page = ""
     if page_type == "email_otp_verification" and not _login_methods(email_payload).get("password"):
-        raise ProtocolError("该账号未开放密码登录通道（仅邮箱验证码）", code="password_flow_unavailable")
+        if _normalize_mail_creds(mail_creds) is not None:
+            stage("邮箱验证码验证")
+            password_payload = _complete_email_otp(
+                ps,
+                email=email,
+                mail_creds=mail_creds,
+                referer=EMAIL_VERIFICATION_PAGE_URL,
+                since_ts=login_started_ts,
+                log=emit_log,
+            )
+            password_page = flow_page_type(password_payload)
+            used_email_otp_only = True
+            if password_page in {"add_phone", "add_phone_required"}:
+                raise ProtocolError("该账号要求手机号验证", code="phone_required")
+        else:
+            raise ProtocolError("该账号未开放密码登录通道（仅邮箱验证码）", code="password_flow_unavailable")
 
-    stage("提交密码")
-    if not str(password or "").strip():
-        raise ProtocolError("登录密码为空", code="password_missing")
-    _ensure_password_page(ps, emit_log)
-    resp = ps.post_auth_json(
-        PASSWORD_VERIFY_URL,
-        {"password": password},
-        referer=PASSWORD_PAGE_URL,
-        flow=FLOW_PASSWORD_VERIFY,
-        step="password/verify",
-    )
-    password_payload = _json_of(resp)
-    password_page = flow_page_type(password_payload)
-    if password_page in {"add_phone", "add_phone_required"}:
-        raise ProtocolError("该账号要求手机号验证", code="phone_required")
+    if not used_email_otp_only:
+        stage("提交密码")
+        if not str(password or "").strip():
+            raise ProtocolError("登录密码为空", code="password_missing")
+        _ensure_password_page(ps, emit_log)
+        resp = ps.post_auth_json(
+            PASSWORD_VERIFY_URL,
+            {"password": password},
+            referer=PASSWORD_PAGE_URL,
+            flow=FLOW_PASSWORD_VERIFY,
+            step="password/verify",
+        )
+        password_payload = _json_of(resp)
+        password_page = flow_page_type(password_payload)
+        if password_page in {"add_phone", "add_phone_required"}:
+            raise ProtocolError("该账号要求手机号验证", code="phone_required")
+        if password_page == "email_otp_verification":
+            stage("邮箱验证码验证")
+            password_payload = _complete_email_otp(
+                ps,
+                email=email,
+                mail_creds=mail_creds,
+                referer=EMAIL_VERIFICATION_PAGE_URL,
+                since_ts=login_started_ts,
+                log=emit_log,
+            )
+            password_page = flow_page_type(password_payload)
+            if password_page in {"add_phone", "add_phone_required"}:
+                raise ProtocolError("该账号要求手机号验证", code="phone_required")
 
     factor_id = extract_totp_factor_id(password_payload, ps.auth_session_cookie_payload())
     verified_payload = password_payload
@@ -229,6 +299,16 @@ def login_codex_oauth_with_password(
             step="mfa/verify",
         )
         verified_payload = _json_of(resp)
+        if flow_page_type(verified_payload) == "email_otp_verification":
+            stage("邮箱验证码验证")
+            verified_payload = _complete_email_otp(
+                ps,
+                email=email,
+                mail_creds=mail_creds,
+                referer=EMAIL_VERIFICATION_PAGE_URL,
+                since_ts=login_started_ts,
+                log=emit_log,
+            )
     elif password_page in {"mfa_challenge", "mfa_verify", "2fa"}:
         raise ProtocolError("服务端要求 2FA，但未返回 factor_id", code="totp_factor_missing")
 
@@ -237,7 +317,14 @@ def login_codex_oauth_with_password(
     hop = next_hop_url(verified_payload, password_payload)
     if not hop:
         raise ProtocolError("登录流程未返回下一步授权地址", code="next_hop_missing")
-    callback_url = _follow_to_codex_callback(ps, hop, emit_log)
+    callback_url = _follow_to_codex_callback(
+        ps,
+        hop,
+        emit_log,
+        email=email,
+        mail_creds=mail_creds,
+        since_ts=login_started_ts,
+    )
     qs = parse_qs(urlparse(callback_url).query)
     auth_code = (qs.get("code") or [""])[0].strip()
     if not auth_code:
@@ -279,3 +366,6 @@ def login_codex_oauth_with_password(
         "plan": meta["plan"],
         "exp": meta["exp"],
     }
+
+
+codex_oauth_login = login_codex_oauth_with_password

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>ChatGPT 2FA Session Manager</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23086b60' d='M12 2 3.5 5.5v6C3.5 16 7 20 12 22c5-2 8.5-6 8.5-10.5v-6Z'/%3E%3Cpath fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='m8.5 12 2.3 2.3 5-5'/%3E%3C/svg%3E">
 <style>
 :root {
   color-scheme: light;
@@ -283,7 +284,7 @@ dialog .head { overflow-wrap:anywhere }
   <div class="wrap mast">
     <div class="brand">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.5 5.5v6C3.5 16 7 20 12 22c5-2 8.5-6 8.5-10.5v-6Z"/><path d="m8.5 12 2.3 2.3 5-5"/></svg>
-<h1>ChatGPT 2FA Session Manager</h1><span class="local">127.0.0.1:8787</span>
+<h1>ChatGPT 2FA Session Manager</h1><span class="local">127.0.0.1:8787</span><button id="updateBadgeBtn" class="small" type="button" hidden style="padding:3px 9px;font-size:12px;border-color:#79b9a9;color:#0d7a5f;background:#edf9f5" title="发现新版本，点击查看更新">发现新版本</button>
     </div>
     <div class="metrics">
       <span id="status" role="status">连接中</span>
@@ -422,9 +423,9 @@ dialog .head { overflow-wrap:anywhere }
             <div class="stack compact" style="margin-top:8px">
               <div class="fields">
                 <div class="field"><label for="rebindMailClientId">clientId（GUID）</label><input type="text" id="rebindMailClientId" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000"></div>
-                <div class="field"><label for="rebindMailRefreshToken">refreshToken</label><input type="password" id="rebindMailRefreshToken" autocomplete="off" spellcheck="false" placeholder="M.C532_...（仅本次内存使用，不写入仓库）"></div>
+                <div class="field"><label for="rebindMailRefreshToken">refreshToken</label><input type="password" id="rebindMailRefreshToken" autocomplete="off" spellcheck="false" placeholder="M.C532_...（换绑成功后存本机 data/mail-creds.json）"></div>
               </div>
-              <div class="spread"><span class="note">支持直接粘贴 <code>邮箱----密码----clientId----refreshToken</code> 或 <code>邮箱----clientId----refreshToken</code> 到上方「新邮箱」框，会自动拆分填入。</span><button class="text small" id="rebindClearMailTokenBtn" type="button">清空接码凭证</button></div>
+              <div class="spread"><span class="note">支持直接粘贴 <code>邮箱----密码----clientId----refreshToken</code> 或 <code>邮箱----clientId----refreshToken</code> 到上方「新邮箱」框，会自动拆分填入。换绑成功后自动保存到本机（不会回传前端），后续登录触发邮箱验证时可自动接码。</span><button class="text small" id="rebindClearMailTokenBtn" type="button">清空接码凭证</button></div>
             </div>
           </details>
           <div class="note" id="rebindMailModeHint" role="status">未填接码 Token，发码后将在本页手动填写验证码。</div>
@@ -551,7 +552,7 @@ dialog .head { overflow-wrap:anywhere }
   <section class="panel" id="vaultCard" data-page="vault" hidden>
     <div class="head spread">
       <div class="row"><h2>账号仓库</h2><span class="tag" id="vaultCount">—</span></div>
-      <div class="actions"><button id="vaultRefreshBtn">刷新</button><button class="primary" id="vaultOpenAddBtn" type="button" title="批量粘贴账号直接存入仓库">添加账号</button></div>
+      <div class="actions"><button id="vaultRefreshBtn">刷新</button><button id="vaultMailImportBtn" type="button" title="批量导入邮箱收件凭证（clientId + refreshToken），登录触发邮箱验证码时自动接码">导入邮箱凭证</button><button class="primary" id="vaultOpenAddBtn" type="button" title="批量粘贴账号直接存入仓库">添加账号</button></div>
     </div>
     <div class="vault-toolbar" id="aliveToolbar">
       <div class="vault-stats">
@@ -559,6 +560,7 @@ dialog .head { overflow-wrap:anywhere }
         <span class="stat-pill ok">存活 <b id="vaultStatAlive">0</b></span>
         <span class="stat-pill bad">封号 <b id="vaultStatBanned">0</b></span>
         <span class="stat-pill busy">缓存 Token <b id="vaultStatCached">0</b></span>
+        <span class="stat-pill">已存收件 <b id="vaultStatMail">0</b></span>
       </div>
       <div class="actions">
         <label class="row" style="gap:6px;font-size:12px;color:var(--secondary)" title="默认只用已缓存的 Token 免登录测活；勾选后，无缓存或已过期的账号会用密码+2FA重新登录并缓存新 Token"><input type="checkbox" id="aliveAllowLogin">无缓存/过期时重登</label>
@@ -682,6 +684,14 @@ dialog .head { overflow-wrap:anywhere }
         <div class="field"><label for="setProtoTimeout">单次请求超时（秒）</label><input id="setProtoTimeout" type="number" min="15" max="180" step="1" value="40" disabled><small>默认 40 秒。</small></div>
       </div>
     </div>
+    <div class="head spread" style="border-top:1px solid var(--line)"><h2>版本与自动更新</h2><button class="text" id="checkUpdateBtn" type="button">立即检查更新</button></div>
+    <div class="pad stack compact">
+      <div class="spread">
+        <span class="note" id="updateStatusText" role="status">当前版本加载中…</span>
+        <button class="small" id="openUpdateDialogBtn" type="button" hidden>查看更新</button>
+      </div>
+      <label class="row" style="gap:8px;font-size:13px"><input type="checkbox" id="setAutoCheckUpdate" checked>启动时自动检测 GitHub 更新并弹窗询问是否更新</label>
+    </div>
     <div class="foot actions"><button id="siteSaveBtn" class="primary" disabled>保存设置</button><button id="siteReload">重新读取</button><span id="siteMsg" class="note" role="status"></span></div>
   </section>
 </main>
@@ -706,6 +716,14 @@ dialog .head { overflow-wrap:anywhere }
     <div class="field" id="metaNoteField">
       <label for="metaNoteInput">自定义备注</label>
       <textarea id="metaNoteInput" rows="3" maxlength="200" placeholder="记录来源、到期提醒、使用场景等…"></textarea>
+    </div>
+    <div class="field" id="metaMailField">
+      <div class="spread">
+        <label for="metaMailInput">邮箱收件凭证（登录自动接码）</label>
+        <button id="metaMailClearBtn" class="small text danger" type="button" hidden>清除凭证</button>
+      </div>
+      <div class="note" id="metaMailStatus">未保存收件凭证</div>
+      <input id="metaMailInput" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴 3/4 段接码串更新（留空则保持不变）">
     </div>
   </div>
   <div class="foot actions"><button id="metaCancelBtn" type="button">取消</button><button class="primary" id="metaSaveBtn" type="button">保存</button></div>
@@ -751,10 +769,36 @@ dialog .head { overflow-wrap:anywhere }
   </div>
   <div class="foot actions"><button id="vaultAddCancelBtn" type="button">取消</button><button class="primary" id="vaultAddSaveBtn" type="button">存入仓库</button></div>
 </dialog>
+<dialog id="mailCredImportDialog" aria-labelledby="mailCredImportTitle" style="width:min(620px,94vw)">
+  <div class="head spread"><h2 id="mailCredImportTitle" class="grow">导入邮箱收件凭证（登录自动接码）</h2><button class="small" id="mailCredImportCloseBtn" type="button">关闭</button></div>
+  <div class="pad stack compact">
+    <div class="field">
+      <label for="mailCredImportText">收件凭证列表（每行一个，仅保存在本机 <code>data/mail-creds.json</code>，不会回传前端）</label>
+      <textarea id="mailCredImportText" class="codeInput codeLines" rows="6" spellcheck="false" autocomplete="off" placeholder="user@outlook.com----邮箱密码----clientId----refreshToken&#10;user@hotmail.com----clientId----refreshToken"></textarea>
+    </div>
+    <label class="row" style="gap:8px;font-size:13px"><input type="checkbox" id="mailCredOnlyExisting" checked>仅绑定仓库中已有的账号（推荐，跳过未入库邮箱）</label>
+    <div class="note" id="mailCredImportMsg" role="status">支持 3/4 段接码串（<code>----</code>、Tab、<code>|</code> 或 <code>:</code> 分隔）。导入后，登录若触发邮箱验证码将自动拉取；未触发时完全按原流程运行。</div>
+  </div>
+  <div class="foot actions"><button id="mailCredImportCancelBtn" type="button">取消</button><button class="primary" id="mailCredImportSaveBtn" type="button">导入并保存</button></div>
+</dialog>
 <dialog id="deleteDialog" aria-labelledby="deleteTitle">
   <div class="head"><h2 id="deleteTitle">删除本机记录</h2></div>
   <div class="pad stack"><p>将删除仓库中的密码、密钥、关联文件和回传额度。此操作无法撤销，队列记录仍会保留。</p><div id="deleteList"></div><span id="deleteStatus" class="note" role="status"></span></div>
   <div class="foot actions"><button id="deleteCancel" autofocus>取消</button><button class="danger" id="deleteConfirm">确认删除</button></div>
+</dialog>
+<dialog id="updateDialog" aria-labelledby="updateDialogTitle" style="width:min(540px,94vw)">
+  <div class="head spread"><h2 id="updateDialogTitle" class="grow">发现新版本，是否更新？</h2><button class="small" id="updateCloseBtn" type="button">关闭</button></div>
+  <div class="pad stack compact">
+    <div id="updateVersionLine" style="font-size:14px;font-weight:600"></div>
+    <ul id="updateCommitList" style="margin:4px 0 0;padding-left:18px;font-size:13px;color:var(--secondary);line-height:1.7"></ul>
+    <div class="note">更新仅同步程序代码，本机 <code>data/</code> 账号仓库、2FA 密钥、收件凭证和设置会完整保留。</div>
+    <div class="note" id="updateDialogMsg" role="status"></div>
+  </div>
+  <div class="foot actions">
+    <button class="text quiet" id="updateSkipBtn" type="button">跳过此版本</button>
+    <button id="updateLaterBtn" type="button">暂不更新</button>
+    <button class="primary" id="updateNowBtn" type="button">立即更新并重启</button>
+  </div>
 </dialog>
 <div id="toast" role="status" hidden></div>
 <script>
@@ -1969,10 +2013,12 @@ function renderVault() {
   const aliveN = accounts.filter(a => a.healthStatus === 'alive').length;
   const bannedN = accounts.filter(a => a.healthStatus === 'banned').length;
   const cachedN = accounts.filter(a => a.hasCachedToken).length;
+  const mailN = accounts.filter(a => a.hasMailCred).length;
   text('vaultStatTotal', totalN);
   text('vaultStatAlive', aliveN);
   text('vaultStatBanned', bannedN);
   text('vaultStatCached', cachedN);
+  text('vaultStatMail', mailN);
   const search = emailKey($('vaultSearch').value);
   const catFilter = $('vaultCategory') ? $('vaultCategory').value : '';
   const healthFilter = $('vaultHealth') ? $('vaultHealth').value : '';
@@ -2010,6 +2056,7 @@ function renderVault() {
       : `<span class="note">未测活</span>`;
     const tokLabel = a.cachedTokenKind === 'oauth' ? 'OAuth缓存' : a.cachedTokenKind === 'session' ? 'Cookie缓存' : 'Token缓存';
     const tokDot = a.hasCachedToken ? `<span class="tok-dot" title="已缓存凭证（${stamp(a.cachedTokenAt, true)}），测活优先免登录">${tokLabel}</span>` : '';
+    const mailDot = a.hasMailCred ? `<span class="tok-dot" data-vault="meta" style="cursor:pointer;color:var(--ok,#0d7a5f)" title="已保存邮箱收件凭证（${stamp(a.mailCredAt, true)}），登录触发邮箱验证时将自动接码">邮箱接码</span>` : '';
     const hTime = a.healthCheckedAt ? `<span class="note">${esc(stamp(a.healthCheckedAt, false).slice(5))}</span>` : '';
     const twofaExport = [
       m.changed ? `<span class="tag ok" title="${m.changedAt ? '修改于 '+stamp(m.changedAt,true) : '已有回传记录'}">已改2FA</span>` : `<span class="note">未改2FA</span>`,
@@ -2024,7 +2071,7 @@ function renderVault() {
       <td><input type="checkbox" class="sub2Pick" aria-label="选择 ${esc(a.email)}" ${selected.has(key) ? 'checked' : ''}></td>
       <td class="email" title="创建于 ${stamp(a.createdAt,true)} · 更新于 ${stamp(a.updatedAt,true)}">${esc(a.email)}${prevLine}</td>
       <td class="cat-cell">${catPill}${noteLine}</td>
-      <td>${hTag}<div class="health-meta">${tokDot}${hTime}</div></td>
+      <td>${hTag}<div class="health-meta">${tokDot}${mailDot}${hTime}</div></td>
       <td>${plan}</td>
       <td>${a.password ? '<button class="text quiet" data-vault="password" aria-pressed="false" title="有密码，点击查看">•••••• 显示</button><code class="pw" hidden></code>' : '<span class="tag warn">无密码</span>'}</td>
       <td>${a.secret || a.otpauth ? `<button class="text" data-vault="detail" title="查看密钥、otpauth 与换绑记录">${a.secret ? '查看' : '链接'}</button>` : '<span class="tag warn">无</span>'}</td>
@@ -2087,6 +2134,15 @@ function openMetaDialog(targets, mode = 'single') {
   $('metaCategoryInput').value = isBatch ? '' : (metaEditTargets[0].category || '');
   $('metaNoteField').hidden = isBatch;
   $('metaNoteInput').value = isBatch ? '' : (metaEditTargets[0].note || '');
+  if ($('metaMailField')) {
+    $('metaMailField').hidden = isBatch;
+    if (!isBatch) {
+      const a = metaEditTargets[0];
+      text('metaMailStatus', a.hasMailCred ? `已保存收件凭证（${stamp(a.mailCredAt, true)}）` : '未保存收件凭证');
+      if ($('metaMailClearBtn')) $('metaMailClearBtn').hidden = !a.hasMailCred;
+      if ($('metaMailInput')) $('metaMailInput').value = '';
+    }
+  }
   const cats = distinctCategories();
   $('metaCategoryChips').innerHTML = cats.map(c => `<button type="button" class="chip" data-chip-cat="${esc(c)}">${esc(c)}</button>`).join('') +
     (cats.length ? '<button type="button" class="chip" data-chip-cat="">清空</button>' : '');
@@ -2107,13 +2163,35 @@ $('metaSaveBtn').onclick = async () => {
       const r = await request('/api/vault/category', { emails: metaEditTargets.map(a => a.email), category });
       toast(`已更新 ${r.count} 个账号分类` + (category ? `：${category}` : '（已设为未分类）'));
     } else if (metaEditTargets[0]) {
-      await request('/api/vault/meta', { email: metaEditTargets[0].email, category, note });
-      toast('已保存分类与备注');
+      const email = metaEditTargets[0].email;
+      await request('/api/vault/meta', { email, category, note });
+      const rawMail = $('metaMailInput') ? $('metaMailInput').value.trim() : '';
+      if (rawMail) {
+        await request('/api/vault/mail-creds/set', { email, raw: rawMail });
+        toast('已保存分类、备注与邮箱收件凭证');
+      } else {
+        toast('已保存分类与备注');
+      }
     }
     $('metaDialog').close();
     await loadVault();
   } catch (e) { toast(e.message, true); }
 };
+if ($('metaMailClearBtn')) {
+  $('metaMailClearBtn').onclick = async () => {
+    const a = metaEditTargets[0];
+    if (!a) return;
+    if (!confirm(`确认清除 ${a.email} 的本机邮箱收件凭证？`)) return;
+    try {
+      await request('/api/vault/mail-creds/set', { email: a.email, clear: true });
+      a.hasMailCred = false;
+      text('metaMailStatus', '未保存收件凭证');
+      $('metaMailClearBtn').hidden = true;
+      toast('已清除邮箱收件凭证');
+      await loadVault();
+    } catch (e) { toast(e.message, true); }
+  };
+}
 async function startAliveCheck(emails) {
   const allowLogin = !!($('aliveAllowLogin') && $('aliveAllowLogin').checked);
   const targets = Array.isArray(emails) ? emails : [];
@@ -2134,6 +2212,36 @@ $('vaultStopAliveBtn').onclick = () => act('/api/vault/check-alive/stop', {}, ()
 $('checkPickedAlive').onclick = () => {
   const picked = accounts.filter(a => selected.has(emailKey(a.email))).map(a => a.email);
   startAliveCheck(picked);
+};
+// 批量导入邮箱收件凭证弹窗
+if ($('vaultMailImportBtn')) {
+  $('vaultMailImportBtn').onclick = () => {
+    $('mailCredImportText').value = '';
+    $('mailCredOnlyExisting').checked = true;
+    message('mailCredImportMsg', '支持 3/4 段接码串（----、Tab、| 或 : 分隔）。导入后，登录若触发邮箱验证码将自动拉取；未触发时完全按原流程运行。');
+    $('mailCredImportDialog').showModal();
+    $('mailCredImportText').focus();
+  };
+}
+$('mailCredImportCloseBtn').onclick = $('mailCredImportCancelBtn').onclick = () => $('mailCredImportDialog').close();
+$('mailCredImportSaveBtn').onclick = async () => {
+  const textVal = $('mailCredImportText').value.trim();
+  const onlyExisting = !!$('mailCredOnlyExisting').checked;
+  if (!textVal) return message('mailCredImportMsg', '请粘贴至少一行邮箱接码凭证。', true);
+  try {
+    const r = await request('/api/vault/mail-creds/import', { text: textVal, onlyExisting });
+    const parts = [`已保存 ${r.saved} 条（匹配仓库 ${r.matched}`];
+    if (r.savedExtra) parts.push(`额外保存 ${r.savedExtra}`);
+    if (r.skippedUnmatched) parts.push(`跳过未入库 ${r.skippedUnmatched}`);
+    const summary = parts.join('，') + '）' + ((r.errors || []).length ? `，异常 ${r.errors.length} 行` : '');
+    toast(summary);
+    if ((r.errors || []).length) {
+      message('mailCredImportMsg', `${summary}\n${r.errors.slice(0, 3).join('\n')}`, true);
+    } else {
+      $('mailCredImportDialog').close();
+    }
+    await loadVault();
+  } catch (e) { message('mailCredImportMsg', e.message, true); }
 };
 // 批量添加到仓库弹窗
 $('vaultOpenAddBtn').onclick = () => {
@@ -2414,6 +2522,7 @@ function setSite(data) {
   if ($('setProtoProxyPool')) $('setProtoProxyPool').value = data.protocolProxyPool || '';
   if ($('setProtoSlots') && data.protocolSlots !== undefined) $('setProtoSlots').value = data.protocolSlots;
   if ($('setProtoTimeout') && data.protocolTimeoutSec !== undefined) $('setProtoTimeout').value = data.protocolTimeoutSec;
+  if ($('setAutoCheckUpdate') && data.autoCheckUpdate !== undefined) $('setAutoCheckUpdate').checked = !!data.autoCheckUpdate;
   savedUrl = data.twofaSiteUrl || ''; siteReady = true;
 }
 async function settings(save = false) {
@@ -2423,7 +2532,8 @@ async function settings(save = false) {
   const body = save ? {twofaSiteUrl:$('twofaSiteUrl').value.trim(),siteEmail:$('siteEmail').value.trim(),sitePassword:$('sitePassword').value,
     queueSlots:num('setQueueSlots',5), exportSlots:num('setExportSlots',5), keepAliveMinutes:num('setKeepAlive',30),
     protocolProxy:$('setProtoProxy').value.trim() || 'auto', protocolPython:$('setProtoPython').value.trim(),
-    protocolProxyPool:$('setProtoProxyPool').value, protocolSlots:num('setProtoSlots',5), protocolTimeoutSec:num('setProtoTimeout',40)} : undefined;
+    protocolProxyPool:$('setProtoProxyPool').value, protocolSlots:num('setProtoSlots',5), protocolTimeoutSec:num('setProtoTimeout',40),
+    autoCheckUpdate:!!($('setAutoCheckUpdate') && $('setAutoCheckUpdate').checked)} : undefined;
   try {
     const result = await request('/api/settings',body);
     setSite(save ? result.settings : result);
@@ -2433,6 +2543,7 @@ async function settings(save = false) {
   finally { savingSite = false; siteFields.forEach(id => $(id).disabled = !siteReady); controls(); }
 }
 siteFields.concat(['setQueueSlots','setExportSlots','setKeepAlive'], protoFields).forEach(id => { if ($(id)) $(id).oninput = () => message('siteMsg','有未保存的更改'); });
+if ($('setAutoCheckUpdate')) $('setAutoCheckUpdate').onchange = () => message('siteMsg','有未保存的更改');
 if ($('protoCheckBtn')) $('protoCheckBtn').onclick = () => refreshProtoStatus();
 $('siteSaveBtn').onclick = () => settings(true);
 $('siteReload').onclick = () => settings();
@@ -2454,9 +2565,129 @@ document.addEventListener('visibilitychange',() => {
   if (document.hidden) maskPrivate();
   updateBrowserView();
 });
+// 自动检测更新
+let updateInfo = null, updatePromptedOnce = false, updatingNow = false;
+function openUpdateDialog(info) {
+  if (!info) return;
+  const localLabel = `v${info.localVersion || '?'}` + (info.localSha ? ` (${info.localSha})` : '');
+  const remoteLabel = (info.remoteVersion ? `v${info.remoteVersion}` : '最新提交') + (info.remoteSha ? ` (${info.remoteSha})` : '');
+  const aheadTxt = info.aheadBy > 0 ? `，领先 ${info.aheadBy} 次提交` : '';
+  text('updateVersionLine', `当前 ${localLabel} → 最新 ${remoteLabel}${aheadTxt}`);
+  const listEl = $('updateCommitList');
+  const commits = Array.isArray(info.commits) ? info.commits : [];
+  listEl.innerHTML = commits.length
+    ? commits.map(c => `<li><code>${esc(c.sha || '')}</code> ${esc(c.message || '')}</li>`).join('')
+    : '<li>点击「立即更新并重启」同步最新提交。</li>';
+  listEl.hidden = false;
+  if (!info.isGitRepo) {
+    message('updateDialogMsg', '当前目录不是 Git 仓库，点击按钮将打开 GitHub 页面供手动下载（保留 data/）。', true);
+    $('updateNowBtn').textContent = '前往 GitHub 下载';
+  } else if (info.dirty) {
+    message('updateDialogMsg', '检测到本地有未提交的代码修改，请先处理本地改动后再自动更新。', true);
+    $('updateNowBtn').textContent = '立即更新并重启';
+  } else {
+    message('updateDialogMsg', '');
+    $('updateNowBtn').textContent = '立即更新并重启';
+  }
+  $('updateNowBtn').disabled = !!updatingNow || (info.isGitRepo && info.dirty);
+  $('updateSkipBtn').disabled = !!updatingNow;
+  $('updateLaterBtn').disabled = !!updatingNow;
+  if (!$('updateDialog').open) $('updateDialog').showModal();
+}
+function renderUpdateUi(info) {
+  if (!info) return;
+  const localLabel = `v${info.localVersion || '?'}` + (info.localSha ? ` (${info.localSha})` : '');
+  const badge = $('updateBadgeBtn');
+  const openBtn = $('openUpdateDialogBtn');
+  if (!info.ok) {
+    text('updateStatusText', `当前 ${localLabel} · 检测失败：${info.error || '无法连接 GitHub'}`);
+    if (badge) badge.hidden = true;
+    if (openBtn) openBtn.hidden = true;
+    return;
+  }
+  if (info.hasUpdate) {
+    const rLabel = info.remoteVersion ? `v${info.remoteVersion}` : info.remoteSha;
+    text('updateStatusText', `当前 ${localLabel} · 发现新版本 ${rLabel}`);
+    if (badge) { badge.textContent = `有新版本 ${rLabel}`; badge.hidden = false; }
+    if (openBtn) openBtn.hidden = false;
+  } else {
+    text('updateStatusText', `当前 ${localLabel} · 已是最新版本`);
+    if (badge) badge.hidden = true;
+    if (openBtn) openBtn.hidden = true;
+  }
+}
+async function checkForUpdates(force = false) {
+  if (force) text('updateStatusText', '正在检查 GitHub 更新…');
+  try {
+    const r = await fetch('/api/update/status' + (force ? '?force=1' : ''), { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    updateInfo = await r.json();
+    renderUpdateUi(updateInfo);
+    if (force) {
+      if (updateInfo.ok && updateInfo.hasUpdate) openUpdateDialog(updateInfo);
+      else if (updateInfo.ok) toast('当前已是最新版本');
+      else toast('检查更新失败：' + (updateInfo.error || '网络异常'), true);
+    } else if (updateInfo.shouldPrompt && !updatePromptedOnce) {
+      updatePromptedOnce = true;
+      openUpdateDialog(updateInfo);
+    }
+  } catch (e) {
+    text('updateStatusText', '检查更新失败：' + e.message);
+    if (force) toast('检查更新失败：' + e.message, true);
+  }
+}
+async function waitServerBackAndReload() {
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 700));
+    try {
+      const r = await fetch('/api/state', { cache: 'no-store' });
+      if (r.ok) { location.reload(); return; }
+    } catch {}
+  }
+  message('updateDialogMsg', '服务重启耗时较长，请手动刷新页面或查看启动窗口。', true);
+}
+if ($('updateBadgeBtn')) $('updateBadgeBtn').onclick = () => openUpdateDialog(updateInfo);
+if ($('openUpdateDialogBtn')) $('openUpdateDialogBtn').onclick = () => openUpdateDialog(updateInfo);
+if ($('checkUpdateBtn')) $('checkUpdateBtn').onclick = () => checkForUpdates(true);
+$('updateCloseBtn').onclick = $('updateLaterBtn').onclick = () => { if (!updatingNow) $('updateDialog').close(); };
+$('updateSkipBtn').onclick = async () => {
+  if (!updateInfo) return;
+  try {
+    await request('/api/update/dismiss', { sha: updateInfo.remoteFullSha || updateInfo.remoteSha || '' });
+    $('updateDialog').close();
+    toast('已跳过此版本提示，后续可在「设置」里随时检查更新');
+  } catch (e) { message('updateDialogMsg', e.message, true); }
+};
+$('updateNowBtn').onclick = async () => {
+  if (!updateInfo || updatingNow) return;
+  if (!updateInfo.isGitRepo) {
+    if (updateInfo.repoUrl) window.open(updateInfo.repoUrl, '_blank', 'noopener');
+    return;
+  }
+  updatingNow = true;
+  $('updateNowBtn').disabled = $('updateSkipBtn').disabled = $('updateLaterBtn').disabled = true;
+  message('updateDialogMsg', '正在从 GitHub 拉取更新，请稍候…');
+  try {
+    const r = await request('/api/update/apply', { restart: true });
+    message('updateDialogMsg', (r.message || '更新完成') + (r.restarting ? ' · 正在重启服务并自动刷新页面…' : ''));
+    if (r.restarting) {
+      await waitServerBackAndReload();
+    } else {
+      updatingNow = false;
+      $('updateNowBtn').disabled = $('updateSkipBtn').disabled = $('updateLaterBtn').disabled = false;
+      await checkForUpdates(false);
+    }
+  } catch (e) {
+    updatingNow = false;
+    $('updateNowBtn').disabled = $('updateSkipBtn').disabled = $('updateLaterBtn').disabled = false;
+    message('updateDialogMsg', '更新失败：' + e.message, true);
+  }
+};
 controls();
 rebuildRbConcurrencyOptions();
-settings();
+settings().then(() => {
+  if (!$('setAutoCheckUpdate') || $('setAutoCheckUpdate').checked) checkForUpdates(false);
+});
 refreshProtoStatus();
 loadVault();
 setInterval(() => { if (!document.hidden && !deleting && (view === 'vault' || view === 'export')) loadVault(); },3000);
