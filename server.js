@@ -1044,11 +1044,17 @@ async function handleVaultCheckAliveStop(req, res) {
 async function handleVaultAdd(req, res) {
   const b = await readBody(req);
   const text = String(b.text || '');
+  const category = b.category !== undefined ? String(b.category).trim().slice(0, 32) : '';
   const parsed = parseAccountLines(text);
   if (!parsed.items.length) return json(res, 400, { error: '没有可解析的账号行（邮箱----密码----2FA密钥）' });
   let added = 0;
   for (const it of parsed.items) {
-    try { store.addOrUpdate({ email: it.email, password: it.password, secret: totp.normalizeSecret(it.secret) }); added++; } catch {}
+    try {
+      const payload = { email: it.email, password: it.password, secret: totp.normalizeSecret(it.secret) };
+      if (category) payload.category = category;
+      store.addOrUpdate(payload);
+      added++;
+    } catch {}
   }
   json(res, 200, { ok: true, added, errors: parsed.errors });
 }

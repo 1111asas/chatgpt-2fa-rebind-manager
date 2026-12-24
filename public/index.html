@@ -172,6 +172,17 @@ body.locked #monitor { position:static }
 .chip-list { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px }
 .chip { padding:3px 10px; border-radius:999px; font-size:12px; border:1px solid var(--border); background:var(--wash); color:var(--secondary) }
 .chip:hover:enabled { border-color:var(--accent); background:var(--mint); color:var(--accent) }
+.codeLines { white-space:pre; overflow-x:auto; line-height:1.75 }
+.line-badge { font-size:11px; padding:1px 7px; border-radius:999px; background:#eff3f5; color:var(--secondary); font-weight:500 }
+.line-badge.ok { background:var(--mint); color:var(--accent) }
+.line-badge.bad { background:var(--rose); color:var(--red) }
+.pick-list { max-height:330px; overflow:auto; border:1px solid var(--line); border-radius:8px; background:white }
+.pick-row { display:flex; align-items:center; gap:10px; padding:9px 12px; border-bottom:1px solid #eef2f5; cursor:pointer; font-size:13px }
+.pick-row:last-child { border-bottom:0 }
+.pick-row:hover { background:#f7fafb }
+.pick-row:has(:checked) { background:#f0faf6 }
+.pick-row .grow { display:flex; flex-direction:column; gap:2px }
+.pick-tags { display:flex; flex-wrap:wrap; gap:4px; align-items:center }
 .tools { padding:13px 20px }
 #vaultSearch { flex:1 1 210px; max-width:340px; padding:7px 11px; font-size:13px }
 #selectionBar { background:var(--mint); padding:10px 20px; font-size:13px; border-top:1px solid #c9e5db }
@@ -327,6 +338,7 @@ dialog .head { overflow-wrap:anywhere }
           <div class="note" id="quickfillMsg" role="status"></div>
         </div>
         <div class="pad stack">
+          <div class="field"><label for="tfaVaultPick">从仓库一键填充账号</label><select id="tfaVaultPick"><option value="">手动输入或从仓库选择</option></select></div>
           <div class="fields">
             <div class="field"><label for="email">邮箱</label><input type="text" inputmode="email" id="email" autocomplete="off" spellcheck="false" placeholder="name@example.com"></div>
             <div class="field"><label for="password">密码</label><input type="password" id="password" autocomplete="off" placeholder="账号密码"></div>
@@ -345,7 +357,7 @@ dialog .head { overflow-wrap:anywhere }
         </div>
       </section>
       <section class="panel pad stack compact" id="secretCard" hidden>
-        <div class="spread"><h2 class="success">新密钥已保存</h2><button id="copySecret" class="small">复制密钥</button></div>
+        <div class="spread"><h2 class="success">新密钥已保存</h2><div class="actions"><button id="copySecretCombo" class="small" type="button">复制整行</button><button id="copySecret" class="small">复制密钥</button></div></div>
         <strong id="outEmail" class="break"></strong>
         <details id="secretDetails"><summary>查看密钥与 otpauth 链接</summary><div class="stack compact"><code id="outSecret"></code><code id="outOtpauth"></code></div></details>
         <small>保存在本机 data/accounts.json 和 data/2fa-&lt;邮箱&gt;.txt</small>
@@ -353,9 +365,9 @@ dialog .head { overflow-wrap:anywhere }
       </div>
       <div id="tfaBatchWrap" class="stack" hidden>
       <section class="panel" id="queueCard">
-        <div class="head spread"><h2>批量添加（修改 2FA）</h2><div class="actions"><button class="text" id="gotoBatchRebindBtn" type="button">去批量换绑邮箱 →</button><button class="text" data-view="settings">引擎与网站设置</button></div></div>
+        <div class="head spread"><h2>批量添加（修改 2FA）</h2><div class="actions"><button class="text" id="queueImportVaultBtn" type="button">从仓库挑选账号</button><button class="text" id="gotoBatchRebindBtn" type="button">去批量换绑邮箱 →</button><button class="text" data-view="settings">引擎与网站设置</button></div></div>
         <div class="pad stack compact">
-          <div class="field"><label for="queueText">每行一个账号</label><textarea id="queueText" class="codeInput" rows="4" spellcheck="false" autocomplete="off" placeholder="邮箱----密码----当前 2FA 密钥&#10;邮箱----密码（仅无痕 Chrome + 2FA 网站可用）"></textarea></div>
+          <div class="field"><div class="spread"><label for="queueText">每行一个账号</label><span class="line-badge" id="queueLineCount">0 行</span></div><textarea id="queueText" class="codeInput codeLines" rows="4" spellcheck="false" autocomplete="off" placeholder="邮箱----密码----当前 2FA 密钥&#10;邮箱----密码（仅无痕 Chrome + 2FA 网站可用）"></textarea></div>
           <div class="spread"><button id="queueAddBtn" disabled>添加到队列</button><span class="note" id="queueMsg" role="status"></span></div>
         </div>
       </section>
@@ -412,7 +424,7 @@ dialog .head { overflow-wrap:anywhere }
                 <div class="field"><label for="rebindMailClientId">clientId（GUID）</label><input type="text" id="rebindMailClientId" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000"></div>
                 <div class="field"><label for="rebindMailRefreshToken">refreshToken</label><input type="password" id="rebindMailRefreshToken" autocomplete="off" spellcheck="false" placeholder="M.C532_...（仅本次内存使用，不写入仓库）"></div>
               </div>
-              <div class="note">支持直接粘贴 <code>邮箱----密码----clientId----refreshToken</code> 或 <code>邮箱----clientId----refreshToken</code> 到上方「新邮箱」框，会自动拆分填入。</div>
+              <div class="spread"><span class="note">支持直接粘贴 <code>邮箱----密码----clientId----refreshToken</code> 或 <code>邮箱----clientId----refreshToken</code> 到上方「新邮箱」框，会自动拆分填入。</span><button class="text small" id="rebindClearMailTokenBtn" type="button">清空接码凭证</button></div>
             </div>
           </details>
           <div class="note" id="rebindMailModeHint" role="status">未填接码 Token，发码后将在本页手动填写验证码。</div>
@@ -439,16 +451,16 @@ dialog .head { overflow-wrap:anywhere }
       </div>
       <div id="rbBatchWrap" class="stack" hidden>
         <section class="panel" id="rbBatchAddCard">
-          <div class="head spread"><h2>批量配对添加（自动接码换绑）</h2><button class="text" id="rbBatchImportVaultBtn" type="button">从仓库导入全部账号</button></div>
+          <div class="head spread"><h2>批量配对添加（自动接码换绑）</h2><button class="text" id="rbBatchImportVaultBtn" type="button">从仓库挑选账号</button></div>
           <div class="pad stack compact">
             <div class="fields">
               <div class="field">
-                <label for="rbBatchOldText">旧账号列表（每行一个）</label>
-                <textarea id="rbBatchOldText" class="codeInput" rows="5" spellcheck="false" autocomplete="off" placeholder="旧邮箱1----密码1----2FA密钥1&#10;旧邮箱2----密码2----2FA密钥2"></textarea>
+                <div class="spread"><label for="rbBatchOldText">旧账号列表（每行一个）</label><span class="line-badge" id="rbBatchOldCount">0 行</span></div>
+                <textarea id="rbBatchOldText" class="codeInput codeLines" rows="6" spellcheck="false" autocomplete="off" placeholder="旧邮箱1----密码1----2FA密钥1&#10;旧邮箱2----密码2----2FA密钥2"></textarea>
               </div>
               <div class="field">
-                <label for="rbBatchNewText">新邮箱接码池（每行一个，按行一一对应）</label>
-                <textarea id="rbBatchNewText" class="codeInput" rows="5" spellcheck="false" autocomplete="off" placeholder="新邮箱1----密码----clientId----refreshToken&#10;新邮箱2----clientId----refreshToken"></textarea>
+                <div class="spread"><label for="rbBatchNewText">新邮箱接码池（每行一个，按行一一对应）</label><span class="line-badge" id="rbBatchNewCount">0 行</span></div>
+                <textarea id="rbBatchNewText" class="codeInput codeLines" rows="6" spellcheck="false" autocomplete="off" placeholder="新邮箱1----密码----clientId----refreshToken&#10;新邮箱2----clientId----refreshToken"></textarea>
               </div>
             </div>
             <div class="spread">
@@ -539,7 +551,7 @@ dialog .head { overflow-wrap:anywhere }
   <section class="panel" id="vaultCard" data-page="vault" hidden>
     <div class="head spread">
       <div class="row"><h2>账号仓库</h2><span class="tag" id="vaultCount">—</span></div>
-      <div class="actions"><button id="vaultRefreshBtn">刷新</button><button class="primary" data-view="single" title="在单账号表单中选择仅存入仓库">添加账号</button></div>
+      <div class="actions"><button id="vaultRefreshBtn">刷新</button><button class="primary" id="vaultOpenAddBtn" type="button" title="批量粘贴账号直接存入仓库">添加账号</button></div>
     </div>
     <div class="vault-toolbar" id="aliveToolbar">
       <div class="vault-stats">
@@ -577,7 +589,7 @@ dialog .head { overflow-wrap:anywhere }
     </div>
     <div class="spread" id="selectionBar" hidden>
       <div class="row"><strong id="selectionCount"></strong><button class="text quiet" id="deselectBtn">取消选择</button></div>
-      <div class="actions"><button class="small" id="checkPickedAlive" type="button">批量测活</button><button class="small" id="batchCategoryBtn" type="button">批量设分类</button><button id="exportPicked">导出 sub2api</button><button class="text danger" id="deletePicked">批量删除</button></div>
+      <div class="actions"><button class="small" id="copyPickedBtn" type="button">复制选中</button><button class="small" id="sendPickedTo2fa" type="button">去批量改 2FA</button><button class="small" id="sendPickedToRebind" type="button">去批量换绑</button><button class="small" id="checkPickedAlive" type="button">批量测活</button><button class="small" id="batchCategoryBtn" type="button">批量设分类</button><button id="exportPicked">导出 sub2api</button><button class="text danger" id="deletePicked">批量删除</button></div>
     </div>
     <div id="vaultBox" class="tableWrap">
       <table aria-label="本机账号">
@@ -682,6 +694,47 @@ dialog .head { overflow-wrap:anywhere }
     </div>
   </div>
   <div class="foot actions"><button id="metaCancelBtn" type="button">取消</button><button class="primary" id="metaSaveBtn" type="button">保存</button></div>
+</dialog>
+<dialog id="vaultPickDialog" aria-labelledby="vaultPickTitle" style="width:min(640px,94vw)">
+  <div class="head spread"><h2 id="vaultPickTitle" class="grow">从仓库挑选账号</h2><button class="small" id="vaultPickCloseBtn" type="button">关闭</button></div>
+  <div class="pad stack compact">
+    <div class="row">
+      <input id="vaultPickSearch" type="search" placeholder="搜索邮箱 / 曾用邮箱 / 分类 / 备注" style="flex:1 1 200px" autocomplete="off" spellcheck="false">
+      <select id="vaultPickCat" aria-label="按分类筛选"><option value="">全部分类</option></select>
+      <select id="vaultPickFilter" aria-label="快速筛选">
+        <option value="all">全部有密码账号</option>
+        <option value="unrebound">仅未换绑邮箱</option>
+        <option value="no2fa">仅未改 2FA</option>
+        <option value="hasSecret">仅带 2FA 密钥</option>
+        <option value="alive">仅存活账号</option>
+      </select>
+    </div>
+    <div class="spread">
+      <label class="row" style="gap:6px;font-size:13px"><input type="checkbox" id="vaultPickSelectAll">全选当前筛选</label>
+      <div class="actions">
+        <span class="note" id="vaultPickCount">已选 0 / 0</span>
+        <label class="row" style="gap:6px;font-size:12px;color:var(--secondary)"><input type="checkbox" id="vaultPickAppend">追加到现有列表</label>
+      </div>
+    </div>
+    <div class="pick-list" id="vaultPickList"></div>
+  </div>
+  <div class="foot actions"><button id="vaultPickCancelBtn" type="button">取消</button><button class="primary" id="vaultPickConfirmBtn" type="button">导入已选账号</button></div>
+</dialog>
+<dialog id="vaultAddDialog" aria-labelledby="vaultAddTitle" style="width:min(580px,94vw)">
+  <div class="head spread"><h2 id="vaultAddTitle" class="grow">批量添加到仓库</h2><button class="small" id="vaultAddCloseBtn" type="button">关闭</button></div>
+  <div class="pad stack compact">
+    <div class="field">
+      <label for="vaultAddText">账号列表（每行一个：<code>邮箱----密码----2FA密钥</code>）</label>
+      <textarea id="vaultAddText" class="codeInput codeLines" rows="6" spellcheck="false" autocomplete="off" placeholder="user1@example.com----pass1----BASE32SECRET&#10;user2@example.com----pass2----BASE32SECRET"></textarea>
+    </div>
+    <div class="field">
+      <label for="vaultAddCatInput">统一分类（可选，留空则不改变已有分类）</label>
+      <input id="vaultAddCatInput" type="text" maxlength="32" autocomplete="off" placeholder="例如：新批 / Plus / Team">
+      <div class="chip-list" id="vaultAddCatChips"></div>
+    </div>
+    <div class="note" id="vaultAddMsg" role="status"></div>
+  </div>
+  <div class="foot actions"><button id="vaultAddCancelBtn" type="button">取消</button><button class="primary" id="vaultAddSaveBtn" type="button">存入仓库</button></div>
 </dialog>
 <dialog id="deleteDialog" aria-labelledby="deleteTitle">
   <div class="head"><h2 id="deleteTitle">删除本机记录</h2></div>
@@ -1159,7 +1212,35 @@ $('cancelBtn').onclick = () => {
   if (confirm('取消当前任务并关闭所有浏览器槽位？已保存的回传额度会保留。')) act('/api/cancel',{},() => toast('已提交取消请求'));
 };
 $('copySecret').onclick = () => copy($('outSecret').textContent);
+$('copySecretCombo').onclick = () => {
+  const mail = $('outEmail').textContent.trim();
+  const sec = $('outSecret').textContent.trim();
+  if (!mail || !sec) return;
+  const rec = accounts.find(a => emailKey(a.email) === emailKey(mail));
+  const pw = (rec && rec.password) || $('password').value || '';
+  copy([mail, pw, sec].join('----'));
+};
 $('copyCallback').onclick = () => copy($('outCallback').value);
+function formatAccountCombo(a) {
+  return a.secret ? [a.email, a.password || '', a.secret].join('----') : [a.email, a.password || ''].join('----');
+}
+function countNonEmptyLines(text) {
+  return String(text || '').split(/\r?\n/).filter(l => { const t = l.trim(); return t && !t.startsWith('#'); }).length;
+}
+function updateBatchLineCounts() {
+  const oldN = countNonEmptyLines(($('rbBatchOldText') || {}).value);
+  const newN = countNonEmptyLines(($('rbBatchNewText') || {}).value);
+  const qN = countNonEmptyLines(($('queueText') || {}).value);
+  if ($('queueLineCount')) text('queueLineCount', qN + ' 行');
+  const ob = $('rbBatchOldCount'), nb = $('rbBatchNewCount');
+  const mismatch = oldN > 0 && newN > 0 && oldN !== newN;
+  const aligned = oldN > 0 && newN > 0 && oldN === newN;
+  if (ob) { ob.textContent = oldN + ' 行'; ob.className = 'line-badge' + (mismatch ? ' bad' : aligned ? ' ok' : ''); }
+  if (nb) { nb.textContent = newN + ' 行'; nb.className = 'line-badge' + (mismatch ? ' bad' : aligned ? ' ok' : ''); }
+  if (mismatch) message('rbBatchAddMsg', `左右行数不一致：旧账号 ${oldN} 行 ≠ 新邮箱 ${newN} 行，请调整后再配对。`, true);
+  else if (aligned) message('rbBatchAddMsg', `行数已对齐：共 ${oldN} 对，可直接点击「配对并加入批量队列」。`);
+}
+$('queueText').addEventListener('input', updateBatchLineCounts);
 // 换绑邮箱（无痕 Chrome）
 let rebindHistorySig = '';
 function parseRebindQuickLine(raw) {
@@ -1190,17 +1271,27 @@ function applyRebindQuickFill() {
   if (!a) return message('rebindQuickMsg','请检查格式：旧邮箱----密码----2FA，或末尾再加 ----新邮箱。',true);
   fillRebindForm(a);
 }
-function renderRebindVaultPick() {
-  const sel = $('rebindVaultPick');
-  if (!sel) return;
-  const prev = sel.value;
-  sel.replaceChildren(new Option('手动输入或从仓库选择', ''));
-  for (const a of accounts) {
-    if (!a.password) continue;
-    sel.add(new Option(a.email + (a.secret ? '' : '（无密钥）'), a.email));
+function renderVaultPickers() {
+  for (const id of ['tfaVaultPick', 'rebindVaultPick']) {
+    const sel = $(id);
+    if (!sel) continue;
+    const prev = sel.value;
+    sel.replaceChildren(new Option('手动输入或从仓库选择', ''));
+    for (const a of accounts) {
+      if (!a.password) continue;
+      const tags = [a.category || '', a.secret ? '' : '无密钥'].filter(Boolean).join('·');
+      sel.add(new Option(a.email + (tags ? `（${tags}）` : ''), a.email));
+    }
+    if (prev && accounts.some(a => a.email === prev)) sel.value = prev;
   }
-  if (prev && accounts.some(a => a.email === prev)) sel.value = prev;
 }
+const renderRebindVaultPick = renderVaultPickers;
+if ($('tfaVaultPick')) $('tfaVaultPick').onchange = () => {
+  const pick = $('tfaVaultPick').value;
+  if (!pick) return;
+  const a = accounts.find(x => x.email === pick);
+  if (a) fillForm(a);
+};
 function renderRebind() {
   const rb = state.rebind || { stage: 'idle', history: [] };
   const awaiting = state.phase === 'rebind_code' || rb.stage === 'verifying';
@@ -1252,9 +1343,10 @@ $('rebindVaultPick').onchange = () => {
   const a = accounts.find(x => x.email === pick);
   if (a) fillRebindForm(a);
 };
+let lastSplitNewMail = '';
 function trySplitNewMailField() {
   const raw = $('rebindNewEmail').value.trim();
-  if (!raw || !/(?:-{4,}|\t|\|)/.test(raw)) return;
+  if (!raw || !/(?:-{4,}|\t|\|)/.test(raw)) return false;
   const parts = raw.split(/\s*(?:-{4,}|\t+|\|)\s*/).map(x => x.trim());
   const isMail = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
   const isGuid = v => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v);
@@ -1262,20 +1354,41 @@ function trySplitNewMailField() {
     $('rebindNewEmail').value = parts[0].toLowerCase();
     $('rebindMailClientId').value = parts[2];
     $('rebindMailRefreshToken').value = parts[3];
+    lastSplitNewMail = parts[0].toLowerCase();
     $('rebindMailTokenDetails').open = true;
     toast('已自动识别并拆分新邮箱接码凭证');
+    return true;
   } else if (parts.length === 3 && isMail(parts[0]) && isGuid(parts[1]) && parts[2].length >= 20) {
     $('rebindNewEmail').value = parts[0].toLowerCase();
     $('rebindMailClientId').value = parts[1];
     $('rebindMailRefreshToken').value = parts[2];
+    lastSplitNewMail = parts[0].toLowerCase();
     $('rebindMailTokenDetails').open = true;
     toast('已自动识别并拆分新邮箱接码凭证');
+    return true;
   }
+  return false;
 }
+if ($('rebindClearMailTokenBtn')) $('rebindClearMailTokenBtn').onclick = () => {
+  $('rebindMailClientId').value = '';
+  $('rebindMailRefreshToken').value = '';
+  lastSplitNewMail = '';
+  toast('已清空接码凭证，将改为手动填码');
+  controls();
+};
 $('rebindNewEmail').addEventListener('paste', () => setTimeout(() => { trySplitNewMailField(); controls(); }, 0));
 for (const id of ['rebindQuickInput','rebindOldEmail','rebindPassword','rebindOldSecret','rebindNewEmail','rebindMailClientId','rebindMailRefreshToken','rebindCodeInput']) {
   $(id).addEventListener('input', () => {
-    if (id === 'rebindNewEmail') trySplitNewMailField();
+    if (id === 'rebindNewEmail') {
+      const split = trySplitNewMailField();
+      const cur = $('rebindNewEmail').value.trim().toLowerCase();
+      if (!split && lastSplitNewMail && cur !== lastSplitNewMail && ($('rebindMailClientId').value || $('rebindMailRefreshToken').value)) {
+        $('rebindMailClientId').value = '';
+        $('rebindMailRefreshToken').value = '';
+        lastSplitNewMail = '';
+        toast('已切换新邮箱，自动清空旧接码凭证');
+      }
+    }
     if (id !== 'rebindCodeInput' && id !== 'rebindNewEmail' && id !== 'rebindMailClientId' && id !== 'rebindMailRefreshToken') message('rebindQuickMsg','');
     controls();
   });
@@ -1348,15 +1461,103 @@ function setRebindSubMode(mode) {
 $('rbModeSingleBtn').onclick = () => setRebindSubMode('single');
 $('rbModeBatchBtn').onclick = () => setRebindSubMode('batch');
 $('gotoBatchRebindBtn').onclick = () => { setRebindSubMode('batch'); navigate('rebind'); };
-$('rbBatchImportVaultBtn').onclick = () => {
-  const lines = accounts.filter(a => a.password).map(a => [a.email, a.password, a.secret || ''].join('----'));
-  if (!lines.length) return toast('仓库里没有带密码的账号', true);
-  $('rbBatchOldText').value = lines.join('\n');
-  message('rbBatchAddMsg', `已从仓库填入 ${lines.length} 个账号，请在右侧填入对应数量的新邮箱接码凭证。`);
-  controls();
+// 通用「从仓库挑选账号」弹窗（支持批量换绑 / 批量改 2FA）
+let vaultPickTarget = 'rebindBatch';
+let vaultPickSelected = new Set();
+let vaultPickVisible = [];
+function openVaultPicker(target) {
+  vaultPickTarget = target === 'twofaBatch' ? 'twofaBatch' : 'rebindBatch';
+  vaultPickSelected = new Set();
+  text('vaultPickTitle', vaultPickTarget === 'twofaBatch' ? '从仓库挑选账号 → 批量修改 2FA' : '从仓库挑选账号 → 批量换绑邮箱');
+  $('vaultPickSearch').value = '';
+  const cats = distinctCategories();
+  $('vaultPickCat').replaceChildren(new Option('全部分类', ''));
+  for (const c of cats) $('vaultPickCat').add(new Option(c, c));
+  $('vaultPickCat').add(new Option('未分类', '__uncat__'));
+  $('vaultPickFilter').value = vaultPickTarget === 'rebindBatch' ? 'unrebound' : 'all';
+  $('vaultPickAppend').checked = false;
+  renderVaultPickerList();
+  $('vaultPickDialog').showModal();
+  $('vaultPickSearch').focus();
+}
+function renderVaultPickerList() {
+  const kw = emailKey($('vaultPickSearch').value);
+  const cat = $('vaultPickCat').value;
+  const f = $('vaultPickFilter').value;
+  vaultPickVisible = accounts.filter(a => {
+    if (!a.password) return false;
+    const hops = accountEmailHops(a);
+    const meta = metadata(a);
+    if (kw && !emailKey(a.email).includes(kw) && !emailKey(a.previousEmail).includes(kw) && !emailKey(a.category).includes(kw) && !emailKey(a.note).includes(kw)) return false;
+    if (cat === '__uncat__' && a.category) return false;
+    if (cat && cat !== '__uncat__' && a.category !== cat) return false;
+    if (f === 'unrebound' && hops.length > 0) return false;
+    if (f === 'no2fa' && meta.changed) return false;
+    if (f === 'hasSecret' && !a.secret) return false;
+    if (f === 'alive' && a.healthStatus !== 'alive') return false;
+    return true;
+  });
+  const checkedInView = vaultPickVisible.filter(a => vaultPickSelected.has(emailKey(a.email))).length;
+  $('vaultPickSelectAll').disabled = !vaultPickVisible.length;
+  $('vaultPickSelectAll').checked = !!vaultPickVisible.length && checkedInView === vaultPickVisible.length;
+  $('vaultPickSelectAll').indeterminate = checkedInView > 0 && checkedInView < vaultPickVisible.length;
+  text('vaultPickCount', `已选 ${vaultPickSelected.size} / 筛选 ${vaultPickVisible.length}`);
+  $('vaultPickConfirmBtn').disabled = !vaultPickSelected.size;
+  $('vaultPickList').innerHTML = vaultPickVisible.map(a => {
+    const k = emailKey(a.email);
+    const meta = metadata(a);
+    const hops = accountEmailHops(a);
+    const tags = [
+      a.category ? `<span class="tag">${esc(a.category)}</span>` : '',
+      a.planType ? `<span class="tag ok">${esc(a.planType)}</span>` : '',
+      hops.length ? `<span class="tag">已换绑</span>` : '',
+      meta.changed ? `<span class="tag ok">已改2FA</span>` : '',
+      !a.secret ? `<span class="tag warn">无密钥</span>` : '',
+      a.healthStatus === 'banned' ? `<span class="tag bad">封号</span>` : '',
+    ].filter(Boolean).join('');
+    return `<label class="pick-row"><input type="checkbox" data-pick-key="${esc(k)}" ${vaultPickSelected.has(k) ? 'checked' : ''}><div class="grow"><strong>${esc(a.email)}</strong>${a.note ? `<span class="note">${esc(a.note)}</span>` : ''}</div><div class="pick-tags">${tags}</div></label>`;
+  }).join('') || '<div class="empty">没有符合条件的账号（可切换上方筛选条件）</div>';
+}
+for (const id of ['vaultPickSearch', 'vaultPickCat', 'vaultPickFilter']) {
+  $(id).addEventListener(id === 'vaultPickSearch' ? 'input' : 'change', renderVaultPickerList);
+}
+$('vaultPickList').onchange = e => {
+  const cb = e.target.closest('[data-pick-key]');
+  if (!cb) return;
+  if (cb.checked) vaultPickSelected.add(cb.dataset.pickKey);
+  else vaultPickSelected.delete(cb.dataset.pickKey);
+  renderVaultPickerList();
 };
+$('vaultPickSelectAll').onchange = () => {
+  for (const a of vaultPickVisible) {
+    const k = emailKey(a.email);
+    if ($('vaultPickSelectAll').checked) vaultPickSelected.add(k);
+    else vaultPickSelected.delete(k);
+  }
+  renderVaultPickerList();
+};
+$('vaultPickCloseBtn').onclick = $('vaultPickCancelBtn').onclick = () => $('vaultPickDialog').close();
+$('vaultPickConfirmBtn').onclick = () => {
+  const chosen = accounts.filter(a => vaultPickSelected.has(emailKey(a.email)) && a.password);
+  if (!chosen.length) return;
+  const lines = chosen.map(formatAccountCombo);
+  const el = $(vaultPickTarget === 'twofaBatch' ? 'queueText' : 'rbBatchOldText');
+  const append = $('vaultPickAppend').checked && el.value.trim();
+  el.value = append ? (el.value.trimEnd() + '\n' + lines.join('\n')) : lines.join('\n');
+  $('vaultPickDialog').close();
+  updateBatchLineCounts();
+  if (vaultPickTarget === 'rbBatchOldText' || vaultPickTarget === 'rebindBatch') {
+    message('rbBatchAddMsg', `已挑选导入 ${chosen.length} 个账号，请在右侧填入对应数量的新邮箱接码凭证。`);
+  } else {
+    message('queueMsg', `已挑选导入 ${chosen.length} 个账号，点击「添加到队列」即可。`);
+  }
+  controls();
+  toast(`已导入 ${chosen.length} 个账号`);
+};
+$('rbBatchImportVaultBtn').onclick = () => openVaultPicker('rebindBatch');
+if ($('queueImportVaultBtn')) $('queueImportVaultBtn').onclick = () => openVaultPicker('twofaBatch');
 for (const id of ['rbBatchOldText', 'rbBatchNewText']) {
-  $(id).addEventListener('input', () => { message('rbBatchAddMsg', ''); controls(); });
+  $(id).addEventListener('input', () => { message('rbBatchAddMsg', ''); updateBatchLineCounts(); controls(); });
 }
 $('rbBatchAddBtn').onclick = () => {
   const oldText = $('rbBatchOldText').value.trim();
@@ -1366,6 +1567,7 @@ $('rbBatchAddBtn').onclick = () => {
     message('rbBatchAddMsg', `已配对新增 ${j.added} 对` + (j.skipped ? `，跳过重复/同邮 ${j.skipped} 对` : ''));
     $('rbBatchOldText').value = '';
     $('rbBatchNewText').value = '';
+    updateBatchLineCounts();
     toast(`已加入 ${j.added} 对批量换绑任务`);
   });
 };
@@ -1812,7 +2014,7 @@ function renderVault() {
       <td>${a.password ? '<button class="text quiet" data-vault="password" aria-pressed="false" title="有密码，点击查看">•••••• 显示</button><code class="pw" hidden></code>' : '<span class="tag warn">无密码</span>'}</td>
       <td>${a.secret || a.otpauth ? `<button class="text" data-vault="detail" title="查看密钥、otpauth 与换绑记录">${a.secret ? '查看' : '链接'}</button>` : '<span class="tag warn">无</span>'}</td>
       <td><div class="row" style="gap:4px">${twofaExport}</div></td>
-      <td><button class="text" data-vault="probe" title="免登录优先测活">测活</button><button class="text quiet" data-vault="meta" title="编辑分类与备注">备注</button><button class="text" data-vault="fill">改 2FA</button><button class="text quiet" data-vault="rebind" title="跳转到换绑邮箱">换绑</button><button class="text quiet" data-vault="export" title="导出 sub2api">导出</button><button class="text danger" data-vault="delete">删除</button></td></tr>`;
+      <td><button class="text" data-vault="copy" title="一键复制 邮箱----密码----2FA">复制</button><button class="text" data-vault="probe" title="免登录优先测活">测活</button><button class="text quiet" data-vault="meta" title="编辑分类与备注">备注</button><button class="text" data-vault="fill">改 2FA</button><button class="text quiet" data-vault="rebind" title="跳转到换绑邮箱">换绑</button><button class="text quiet" data-vault="export" title="导出 sub2api">导出</button><button class="text danger" data-vault="delete">删除</button></td></tr>`;
   }).join('');
   renderAliveProgress(state.aliveCheck || {});
   renderSelection();
@@ -1918,6 +2120,60 @@ $('checkPickedAlive').onclick = () => {
   const picked = accounts.filter(a => selected.has(emailKey(a.email))).map(a => a.email);
   startAliveCheck(picked);
 };
+// 批量添加到仓库弹窗
+$('vaultOpenAddBtn').onclick = () => {
+  $('vaultAddText').value = '';
+  $('vaultAddCatInput').value = '';
+  message('vaultAddMsg', '');
+  const cats = distinctCategories();
+  $('vaultAddCatChips').innerHTML = cats.map(c => `<button type="button" class="chip" data-add-chip="${esc(c)}">${esc(c)}</button>`).join('');
+  $('vaultAddDialog').showModal();
+  $('vaultAddText').focus();
+};
+$('vaultAddCatChips').onclick = e => {
+  const b = e.target.closest('[data-add-chip]');
+  if (b) $('vaultAddCatInput').value = b.dataset.addChip;
+};
+$('vaultAddCloseBtn').onclick = $('vaultAddCancelBtn').onclick = () => $('vaultAddDialog').close();
+$('vaultAddSaveBtn').onclick = async () => {
+  const textVal = $('vaultAddText').value.trim();
+  const category = $('vaultAddCatInput').value.trim();
+  if (!textVal) return message('vaultAddMsg', '请粘贴至少一行账号。', true);
+  try {
+    const r = await request('/api/vault/add', { text: textVal, category });
+    const errs = (r.errors || []).length;
+    toast(`已存入 ${r.added} 个账号` + (errs ? `（跳过 ${errs} 行）` : ''));
+    if (errs) message('vaultAddMsg', `已存入 ${r.added} 个，以下行格式有误：\n${r.errors.slice(0, 3).join('\n')}`, true);
+    else $('vaultAddDialog').close();
+    await loadVault();
+  } catch (e) { message('vaultAddMsg', e.message, true); }
+};
+$('copyPickedBtn').onclick = async () => {
+  const picked = accounts.filter(a => selected.has(emailKey(a.email)));
+  if (!picked.length) return;
+  await copy(picked.map(formatAccountCombo).join('\n'));
+  toast(`已复制 ${picked.length} 条账号（邮箱----密码----2FA）`);
+};
+$('sendPickedTo2fa').onclick = () => {
+  const picked = accounts.filter(a => selected.has(emailKey(a.email)) && a.password);
+  if (!picked.length) return toast('所选账号中没有带密码的账号', true);
+  $('queueText').value = picked.map(formatAccountCombo).join('\n');
+  setTwofaSubMode('batch');
+  navigate('twofa');
+  updateBatchLineCounts();
+  message('queueMsg', `已带入 ${picked.length} 个账号，点击「添加到队列」即可。`);
+  controls();
+};
+$('sendPickedToRebind').onclick = () => {
+  const picked = accounts.filter(a => selected.has(emailKey(a.email)) && a.password);
+  if (!picked.length) return toast('所选账号中没有带密码的账号', true);
+  $('rbBatchOldText').value = picked.map(formatAccountCombo).join('\n');
+  setRebindSubMode('batch');
+  navigate('rebind');
+  updateBatchLineCounts();
+  message('rbBatchAddMsg', `已带入 ${picked.length} 个账号，请在右侧填入对应数量的新邮箱接码凭证。`);
+  controls();
+};
 $('batchCategoryBtn').onclick = () => {
   const targets = accounts.filter(a => selected.has(emailKey(a.email)));
   openMetaDialog(targets, 'batch');
@@ -1938,6 +2194,7 @@ $('vaultRows').onclick = e => {
       }
       break;
     }
+    case 'copy': copy(formatAccountCombo(a)).then(() => toast('已复制：' + a.email)); break;
     case 'probe': startAliveCheck([a.email]); break;
     case 'meta': openMetaDialog([a], 'single'); break;
     case 'detail': showDetail(a); break;
