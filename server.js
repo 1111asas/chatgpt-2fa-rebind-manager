@@ -1218,33 +1218,52 @@ function sub2OutDir() {
   try { fs.mkdirSync(dir, { recursive: true }); } catch {}
   return dir;
 }
+const EXPORT_FILE_RE = /^(?:sub2api|cockpit).*\.json$/i;
+const EXPORT_CTLS = new Set();
+let singlePageExportLocked = false;
+
 function listSub2Exports() {
   try {
     const dir = sub2OutDir();
-    return fs.readdirSync(dir).filter((f) => /^sub2api.*\.json$/i.test(f)).map((f) => {
+    return fs.readdirSync(dir).filter((f) => EXPORT_FILE_RE.test(f)).map((f) => {
       const full = path.join(dir, f);
       const st = fs.statSync(full);
-      let accounts = 0, emails = [], mode = '';
+      let accounts = 0, emails = [], mode = '', format = /^cockpit/i.test(f) ? 'cockpit' : 'sub2api';
       try {
         const j = JSON.parse(fs.readFileSync(full, 'utf8'));
-        accounts = (j.accounts || []).length;
-        emails = (j.accounts || []).map((x) => (x.credentials && x.credentials.email) || x.name || '').filter(Boolean);
-        mode = j.accounts && j.accounts[0] && j.accounts[0].credentials && j.accounts[0].credentials.refresh_token ? 'oauth' : (j.accounts && j.accounts[0] && j.accounts[0].credentials && j.accounts[0].credentials.expires_at ? 'session' : '');
+        if (j && Array.isArray(j.accounts)) {
+          format = 'sub2api';
+          accounts = j.accounts.length;
+          emails = j.accounts.map((x) => (x.credentials && x.credentials.email) || x.name || '').filter(Boolean);
+          mode = j.accounts[0] && j.accounts[0].credentials && j.accounts[0].credentials.refresh_token ? 'oauth' : (j.accounts[0] && j.accounts[0].credentials && j.accounts[0].credentials.expires_at ? 'session' : '');
+        } else if (Array.isArray(j)) {
+          format = 'cockpit';
+          accounts = j.length;
+          emails = j.map((x) => (x && x.email) || '').filter(Boolean);
+          mode = 'oauth';
+        } else if (j && j.type === 'codex') {
+          format = 'cockpit';
+          accounts = 1;
+          emails = j.email ? [j.email] : [];
+          mode = 'oauth';
+        }
       } catch {}
-      return { name: f, size: st.size, mtime: st.mtime.toISOString(), accounts, emails, mode };
+      return { name: f, size: st.size, mtime: st.mtime.toISOString(), accounts, emails, mode, format };
     }).sort((a, b) => b.mtime.localeCompare(a.mtime));
   } catch { return []; }
 }
 
 // 导出任务状态（内存）
 const EXPORT = {
-  running: false, mode: 'oauth', total: 0, done: 0, succeeded: 0, failed: 0,
+  running: false, mode: 'oauth', format: 'sub2api', engine: 'chrome', reuseCache: true,
+  total: 0, done: 0, succeeded: 0, failed: 0,
   startedAt: 0, finishedAt: 0, file: '', files: [], results: [], errors: [], active: 0,
   cancel: false,
 };
 function exportSnapshot() {
   return {
-    running: !!EXPORT.running, mode: EXPORT.mode, total: EXPORT.total, done: EXPORT.done,
+    running: !!EXPORT.running, mode: EXPORT.mode, format: EXPORT.format, engine: EXPORT.engine, reuseCache: !!EXPORT.reuseCache,
+    total: EXPORT.total, done: EXPORT.done,
     succeeded: EXPORT.succeeded, failed: EXPORT.failed, startedAt: EXPORT.startedAt, finishedAt: EXPORT.finishedAt,
     file: EXPORT.file, files: EXPORT.files || [], active: EXPORT.active,
     results: EXPORT.results.slice(-200), errors: EXPORT.errors.slice(-80),
@@ -1269,9 +1288,22 @@ async function handleSub2Events(req, res, u) {
 
 async function handleSub2Status(req, res) { json(res, 200, sub2Snapshot()); }
 
+async function handleSub2Stop(req, res) {
+  if (S.sub2ExportBusy || EXPORT.running) {
+    EXPORT.cancel = true;
+    for (const ctl of [...EXPORT_CTLS]) {
+      ctl.cancelled = true;
+      if (ctl.browser) closeBrowserFast(ctl.browser, 1500).catch(() => {});
+    }
+    killAllProcs();
+    sub2Event('已请求停止导出，正在关闭活跃任务…');
+  }
+  json(res, 200, { ok: true });
+}
+
 async function handleSub2ClearFile(req, res, u) {
   const name = path.basename(String(u.query.file || ''));
-  if (!/^sub2api.*\.json$/i.test(name)) return json(res, 400, { error: '文件名不合法' });
+  if (!EXPORT_FILE_RE.test(name)) return json(res, 400, { error: '文件名不合法' });
   const full = path.join(sub2OutDir(), name);
   try { if (fs.existsSync(full)) fs.unlinkSync(full); return json(res, 200, { ok: true }); }
   catch (e) { return json(res, 500, { error: String(e && e.message || e) }); }
@@ -1280,7 +1312,7 @@ async function handleSub2ClearFile(req, res, u) {
 /** 读取已生成的导出文件（给前端下载） */
 async function handleSub2Download(req, res, u) {
   const name = path.basename(String(u.query.file || ''));
-  if (!/^sub2api.*\.json$/i.test(name)) return json(res, 400, { error: '文件名不合法' });
+  if (!EXPORT_FILE_RE.test(name)) return json(res, 400, { error: '文件名不合法' });
   const full = path.join(sub2OutDir(), name);
   if (!fs.existsSync(full)) return json(res, 404, { error: '文件不存在' });
   const body = fs.readFileSync(full);
@@ -1288,16 +1320,18 @@ async function handleSub2Download(req, res, u) {
   res.end(body);
 }
 
-/** 把多个账号打包成一个 sub2api 导入文件（也可一个账号单独成文件） */
-function writeExportFile(accountsOut, mode, singleEmail) {
-  const doc = sub2apiConv.buildSub2apiDocument(accountsOut);
+/** 把多个账号打包成 sub2api 或 Cockpit Tools 导入文件（也可每账号单独成文件） */
+function writeExportFile(accountsOut, mode, singleEmail, format = 'sub2api') {
+  const isCockpit = format === 'cockpit';
+  const doc = isCockpit ? sub2apiConv.buildCockpitDocument(accountsOut) : sub2apiConv.buildSub2apiDocument(accountsOut);
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const prefix = isCockpit ? 'cockpit-' : 'sub2api-';
   let name;
   if (singleEmail) {
     const slug = String(singleEmail).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 48);
-    name = 'sub2api-' + (mode === 'oauth' ? 'oauth-' : 'session-') + slug + '-' + stamp + '.json';
+    name = prefix + (isCockpit ? 'codex-' : (mode === 'oauth' ? 'oauth-' : 'session-')) + slug + '-' + stamp + '.json';
   } else {
-    name = 'sub2api-import-' + (mode === 'oauth' ? 'oauth-' : 'session-') + stamp + '-' + accountsOut.length + 'acc.json';
+    name = prefix + 'import-' + (isCockpit ? 'codex-' : (mode === 'oauth' ? 'oauth-' : 'session-')) + stamp + '-' + accountsOut.length + 'acc.json';
   }
   const full = path.join(sub2OutDir(), name);
   fs.writeFileSync(full, JSON.stringify(doc, null, 2), 'utf8');
@@ -1305,39 +1339,68 @@ function writeExportFile(accountsOut, mode, singleEmail) {
 }
 
 /**
- * 导出 sub2api 导入 JSON（异步批量池）。
- * 输入：{ emails: [...], mode: 'oauth' | 'session' }
- *  - oauth  ：Codex OAuth 授权拿 access_token + refresh_token（sub2api 可自动续期保活）
- *  - session：ChatGPT Web session 的 accessToken（无 refresh_token）
- * 若该账号此刻正好在「待回传」的槽位（浏览器已登录），直接复用那个页面走授权，导出后关闭该槽位。
+ * 导出 sub2api / Cockpit Tools JSON（异步批量池）。
+ * 优先级：1) 复用本地缓存凭证（0 登录） → 2) 复用已打开的单账号或队列浏览器 → 3) 独立授权（Chrome 或纯协议）。
  */
 async function handleSub2Export(req, res) {
   const b = await readBody(req);
   const emails = (Array.isArray(b.emails) ? b.emails : String(b.emails || '').split(/[\s,;]+/)).map((x) => String(x || '').trim()).filter(Boolean);
   if (!emails.length) return json(res, 400, { error: '请选择要导出的账号' });
-  if (S.sub2ExportBusy) return json(res, 409, { error: '上一次导出还没结束，请稍候。' });
+  if (S.sub2ExportBusy) return json(res, 409, { error: '上一次导出还没结束，请稍候或先点「停止导出」。' });
   if (S.phase === 'phase1' || S.phase === 'codex' || S.phase === 'rebind_running' || S.phase === 'rebind_code' || rebindBatchBusy() || queueRunning()) return json(res, 409, { error: '有任务在运行，请等它结束再导出。' });
 
-  const mode = String(b.mode || 'oauth') === 'session' ? 'session' : 'oauth';
-  const split = String(b.split || 'one') === 'split';
+  const format = String(b.format || 'sub2api') === 'cockpit' ? 'cockpit' : 'sub2api';
+  const mode = format === 'cockpit' ? 'oauth' : (String(b.mode || 'oauth') === 'session' ? 'session' : 'oauth');
+  const engine = (mode === 'oauth' && normEngine(b.engine) === 'protocol') ? 'protocol' : 'chrome';
+  const reuseCache = b.reuseCache !== undefined ? !!b.reuseCache : true;
+  const split = b.split === true || String(b.split || 'one') === 'split';
+
   S.sub2ExportBusy = true;
   SUB2_EVENT.lines = [];
-  EXPORT.running = true; EXPORT.mode = mode; EXPORT.total = emails.length; EXPORT.done = 0; EXPORT.succeeded = 0;
+  EXPORT.running = true; EXPORT.mode = mode; EXPORT.format = format; EXPORT.engine = engine; EXPORT.reuseCache = reuseCache;
+  EXPORT.total = emails.length; EXPORT.done = 0; EXPORT.succeeded = 0;
   EXPORT.failed = 0; EXPORT.startedAt = Date.now(); EXPORT.finishedAt = 0; EXPORT.file = ''; EXPORT.files = []; EXPORT.results = []; EXPORT.errors = []; EXPORT.active = 0;
   EXPORT.cancel = false;
-  sub2Event('开始导出：' + emails.length + ' 个账号；方式=' + (mode === 'oauth' ? 'Codex OAuth（带 refresh_token，可保活）' : 'Web session（无 refresh_token）') + '；并发上限 ' + exportLimit() + '；文件=' + (split ? '每账号单独一个' : '合并为一个'));
-  runExportPool(emails, mode, split).catch((e) => { sub2Event('导出任务异常：' + (e && e.message || e)); EXPORT.running = false; S.sub2ExportBusy = false; });
-  json(res, 200, { ok: true, started: true, total: emails.length, limit: exportLimit(), mode, split });
+  const limit = engine === 'protocol' ? Math.max(1, parseInt(store.loadSettings().protocolSlots, 10) || 5) : exportLimit();
+  sub2Event(`开始导出：${emails.length} 个账号 · 格式=${format === 'cockpit' ? 'Cockpit JSON' : 'sub2api JSON'} · 方式=${mode === 'oauth' ? 'Codex OAuth（可续期）' : 'Web session'} · 引擎=${engine === 'protocol' ? '纯协议' : '无痕 Chrome'} · 优先复用=${reuseCache ? '开' : '关'} · 并发 ${limit} · 文件=${split ? '每账号单独一个' : '合并为一个'}`);
+  runExportPool(emails, mode, split, { format, engine, reuseCache }).catch((e) => { sub2Event('导出任务异常：' + (e && e.message || e)); EXPORT.running = false; S.sub2ExportBusy = false; });
+  json(res, 200, { ok: true, started: true, total: emails.length, limit, mode, format, engine, reuseCache, split });
 }
 
-async function runExportPool(emails, mode, split) {
-  const limit = exportLimit();
+async function runExportPool(emails, mode, split, opts = {}) {
+  const format = opts.format === 'cockpit' ? 'cockpit' : 'sub2api';
+  const engine = (mode === 'oauth' && opts.engine === 'protocol') ? 'protocol' : 'chrome';
+  const reuseCache = opts.reuseCache !== undefined ? !!opts.reuseCache : true;
+  const st = store.loadSettings();
+  const limit = engine === 'protocol' ? Math.max(1, parseInt(st.protocolSlots, 10) || 5) : exportLimit();
   const nowSec = () => Math.floor(Date.now() / 1000);
   const queue = emails.slice();
   const accountsOut = [];
-  const failedEmails = [];
   const successes = [];
   let running = 0;
+  let proxyIdx = 0;
+
+  const buildAccountObj = (tkOrSess, target, isOAuth) => {
+    if (format === 'cockpit') return sub2apiConv.buildCockpitAccountFromOAuth(tkOrSess, { email: target });
+    if (isOAuth) return sub2apiConv.buildSub2apiAccountFromOAuth(tkOrSess, { name: target, email: target });
+    return sub2apiConv.buildSub2apiAccount(tkOrSess, { name: target });
+  };
+
+  const recordOk = (target, acc, planInfo, exp, hasRefresh, extra = {}) => {
+    try { store.addOrUpdate({ email: target, planType: planInfo.planType || undefined, planExpiresAt: planInfo.planExpiresAt || undefined }); } catch {}
+    accountsOut.push(acc);
+    EXPORT.done++; EXPORT.succeeded++;
+    const planLabel = (acc.credentials && acc.credentials.plan_type) || planInfo.planType || '';
+    EXPORT.results.push({
+      email: target, ok: true, mode, format, plan: planLabel,
+      expiresAt: exp ? new Date(exp * 1000).toISOString() : '',
+      hasRefresh: !!hasRefresh,
+      ...extra,
+    });
+    store.markExported(target, { mode, format });
+    successes.push({ email: target, account: acc });
+  };
+
   await new Promise((resolve) => {
     let finished = false;
     const maybeDone = () => {
@@ -1354,11 +1417,14 @@ async function runExportPool(emails, mode, split) {
       maybeDone();
     };
     const recordFail = (email, msg) => {
-      EXPORT.done++; EXPORT.failed++; failedEmails.push(email);
+      EXPORT.done++; EXPORT.failed++;
       EXPORT.results.push({ email, ok: false, error: String(msg).slice(0, 400) });
       sub2Event('✗ ' + email + '：' + String(msg).split('\n')[0].slice(0, 200));
     };
     const work = async (email) => {
+      if (EXPORT.cancel) return;
+      const curIdx = proxyIdx++;
+      const proxy = protocolLib.resolveProxy(st, curIdx);
       const rec = store.find(email);
       let target = email;
       if (!rec) {
@@ -1367,8 +1433,102 @@ async function runExportPool(emails, mode, split) {
         target = hit.email;
       }
       const account = store.find(target);
-      if (!account.password || !account.secret) return recordFail(target, '缺少密码或 2FA 密钥，无法登录');
-      // 复用一个已登录的「待回传」槽位页面（最快，也省一次登录）
+
+      // 优先 1：复用本地缓存凭证（0 登录！）
+      if (reuseCache) {
+        const cached = store.getToken(target);
+        if (mode === 'oauth' && cached && cached.refreshToken) {
+          const validLocal = cached.accessToken && (format !== 'cockpit' || cached.idToken) && store.jwtExpSec(cached.accessToken) > nowSec() + 600;
+          if (validLocal) {
+            try {
+              const tk = { access_token: cached.accessToken, refresh_token: cached.refreshToken, id_token: cached.idToken || '' };
+              const acc = buildAccountObj(tk, target, true);
+              const planInfo = sub2apiConv.planInfoFromTokens(tk);
+              const exp = Number((sub2apiConv.decodeJwtPayload(tk.access_token) || {}).exp || 0);
+              recordOk(target, acc, planInfo, exp, true, { reusedCache: true });
+              sub2Event('✓ ' + target + '：直接复用本地缓存 OAuth 凭证导出（免登录）');
+              return;
+            } catch {}
+          } else {
+            try {
+              sub2Event('▶ ' + target + '：尝试用本地缓存 refresh_token 静默续期导出（免登录）…');
+              const rr = await protocolLib.protocolOAuthCodex({
+                email: target, refreshToken: cached.refreshToken, refreshOnly: true,
+                proxy, timeoutSec: st.protocolTimeoutSec, pythonPath: st.protocolPython, onSpawn: trackProc,
+              });
+              if (EXPORT.cancel) return;
+              if (rr.ok && rr.tokens && rr.tokens.access_token) {
+                const tk = rr.tokens;
+                if (format !== 'cockpit' || tk.id_token) {
+                  store.saveToken(target, { accessToken: tk.access_token, refreshToken: tk.refresh_token, idToken: tk.id_token || '', source: 'oauth_refresh' });
+                  const acc = buildAccountObj(tk, target, true);
+                  const planInfo = sub2apiConv.planInfoFromTokens(tk);
+                  const exp = Number((sub2apiConv.decodeJwtPayload(tk.access_token) || {}).exp || 0);
+                  recordOk(target, acc, planInfo, exp, !!tk.refresh_token, { reusedCache: true });
+                  sub2Event('✓ ' + target + '：静默续期成功，已复用缓存导出（免登录）');
+                  return;
+                }
+              }
+              sub2Event('   缓存凭证已失效或缺少 id_token，继续走在线授权…');
+            } catch (e) {
+              sub2Event('   缓存续期跳过：' + String(e.message || e).slice(0, 100));
+            }
+          }
+        } else if (mode === 'session' && format === 'sub2api' && cached && cached.accessToken && store.jwtExpSec(cached.accessToken) > nowSec() + 600) {
+          try {
+            const sess = { accessToken: cached.accessToken, user: { email: target } };
+            const acc = buildAccountObj(sess, target, false);
+            const planInfo = sub2apiConv.planInfoFromSession(sess);
+            const exp = Number((sub2apiConv.decodeJwtPayload(sess.accessToken) || {}).exp || 0);
+            recordOk(target, acc, planInfo, exp, false, { reusedCache: true });
+            sub2Event('✓ ' + target + '：直接复用本地缓存 Web session 导出（免登录）');
+            return;
+          } catch {}
+        }
+      }
+
+      // 优先 2a：复用当前仍开着的单账号浏览器（ready 或 rebind_done）
+      const canReuseSingle = !singlePageExportLocked && browserAlive(S.browser) && S.page
+        && ['ready', 'rebind_done'].includes(S.phase)
+        && String(S.email || '').toLowerCase() === target.toLowerCase();
+      if (canReuseSingle) {
+        singlePageExportLocked = true;
+        const ctl = S.ctl || { attempts: new Map(), codeProvider: { getCode: async () => await totp.freshCode(account.secret) }, log: (m) => sub2Event('   ' + m), step: () => {} };
+        try {
+          sub2Event('▶ ' + target + '：复用当前已打开的单账号浏览器导出…');
+          if (mode === 'oauth') {
+            const tk = (await runCodexOAuthOnPage(S.page, ctl, oauthLib, { email: target })).tokens || {};
+            if (tk.access_token || tk.refresh_token) {
+              store.saveToken(target, { accessToken: tk.access_token, refreshToken: tk.refresh_token, idToken: tk.id_token || '', source: 'oauth_export' });
+            }
+            const acc = buildAccountObj(tk, target, true);
+            const planInfo = sub2apiConv.planInfoFromTokens(tk);
+            const exp = Number((sub2apiConv.decodeJwtPayload(tk.access_token) || {}).exp || 0);
+            recordOk(target, acc, planInfo, exp, !!tk.refresh_token, { reusedSlot: 'single' });
+            sub2Event('✓ ' + target + '：已生成（复用了当前单账号浏览器）');
+            return;
+          } else {
+            const r = await S.page.evaluate(async () => {
+              const res = await fetch('/api/auth/session', { credentials: 'include', headers: { Accept: 'application/json' } });
+              return res.ok ? await res.json() : null;
+            });
+            if (!r || !r.accessToken) throw new Error('单账号浏览器未读取到 accessToken');
+            store.saveToken(target, { accessToken: r.accessToken, source: 'web_export' });
+            const acc = buildAccountObj(r, target, false);
+            const planInfo = sub2apiConv.planInfoFromSession(r);
+            const exp = Number((sub2apiConv.decodeJwtPayload(r.accessToken) || {}).exp || 0);
+            recordOk(target, acc, planInfo, exp, false, { reusedSlot: 'single' });
+            sub2Event('✓ ' + target + '：已生成 Web session（复用了当前单账号浏览器）');
+            return;
+          }
+        } catch (e) {
+          sub2Event('   复用单账号浏览器失败（' + String(e.message || e).split('\n')[0].slice(0, 120) + '），改为独立导出…');
+        } finally {
+          singlePageExportLocked = false;
+        }
+      }
+
+      // 优先 2b：复用队列里已登录的「待回传」槽位浏览器
       const w = mode === 'oauth' ? workerByEmail(target) : null;
       if (w && w.status === 'ready' && w.page) {
         try {
@@ -1376,68 +1536,84 @@ async function runExportPool(emails, mode, split) {
           w.status = 'exporting'; w.updatedAt = Date.now();
           const tk = (await runCodexOAuthOnPage(w.page, w.ctl, oauthLib, { email: target })).tokens || {};
           if (tk.access_token || tk.refresh_token) {
-            store.saveToken(target, { accessToken: tk.access_token, refreshToken: tk.refresh_token, source: 'oauth_export' });
+            store.saveToken(target, { accessToken: tk.access_token, refreshToken: tk.refresh_token, idToken: tk.id_token || '', source: 'oauth_export' });
           }
-          const acc = sub2apiConv.buildSub2apiAccountFromOAuth(tk, { name: target, email: target });
-          accountsOut.push(acc);
+          const acc = buildAccountObj(tk, target, true);
           const planInfo = sub2apiConv.planInfoFromTokens(tk);
-          try { store.addOrUpdate({ email: target, password: account.password, planType: planInfo.planType, planExpiresAt: planInfo.planExpiresAt }); } catch {}
           const exp = Number((sub2apiConv.decodeJwtPayload(tk.access_token) || {}).exp || 0);
-          EXPORT.done++; EXPORT.succeeded++;
-          EXPORT.results.push({ email: target, ok: true, mode: 'oauth', plan: (acc.credentials || {}).plan_type || '', expiresAt: exp ? new Date(exp * 1000).toISOString() : '', hasRefresh: !!acc.credentials.refresh_token, reusedSlot: w.slot });
-          store.markExported(target, { mode: 'oauth' });
-          successes.push({ email: target, account: acc });
+          recordOk(target, acc, planInfo, exp, !!tk.refresh_token, { reusedSlot: w.slot });
           sub2Event('✓ ' + target + '：OAuth 账号已生成（复用了槽位' + w.slot + '）');
           if (w.item) { w.item.status = 'consumed'; w.item.step = 'consumed'; w.item.error = ''; persistQueue(); }
           await closeQueueWorker(w);
           fillQueueSlots(); maybeFinishQueue();
           return;
         } catch (e) {
-          // 复用失败则退回独立登录
           sub2Event('   复用槽位失败（' + String(e.message || e).split('\n')[0].slice(0, 120) + '），改为独立登录导出…');
           try { w.status = 'ready'; w.updatedAt = Date.now(); } catch {}
         }
       }
+
+      if (!account.password || !account.secret) return recordFail(target, '缺少密码或 2FA 密钥，无法重新登录授权');
+
+      // 优先 3：独立授权（纯协议 or 无痕 Chrome）
       let lastErr = '';
       for (let attempt = 1; attempt <= 2; attempt++) {
-        const ctl = { attempts: new Map(), codeProvider: { getCode: async () => await totp.freshCode(account.secret) }, log: (m) => sub2Event('   ' + m), step: () => {} };
+        if (EXPORT.cancel) return;
+        const ctl = { attempts: new Map(), cancelled: false, codeProvider: { getCode: async () => await totp.freshCode(account.secret) }, log: (m) => sub2Event('   ' + m), step: () => {} };
+        EXPORT_CTLS.add(ctl);
         try {
-          let acc, planInfo, exp = 0;
-          if (mode === 'oauth') {
-            sub2Event('▶ ' + target + '：Codex OAuth 授权（第 ' + attempt + ' 次）…');
-            const r = await captureCodexOAuth({ email: target, password: account.password, secret: account.secret }, ctl, oauthLib);
-            const tk = r.tokens || {};
-            if (tk.access_token || tk.refresh_token) {
-              store.saveToken(target, { accessToken: tk.access_token, refreshToken: tk.refresh_token, source: 'oauth_export' });
-            }
-            acc = sub2apiConv.buildSub2apiAccountFromOAuth(tk, { name: target, email: target });
+          let acc, planInfo, exp = 0, hasRefresh = false;
+          if (mode === 'oauth' && engine === 'protocol') {
+            sub2Event('▶ ' + target + '：纯协议 Codex OAuth 授权（第 ' + attempt + ' 次）…');
+            const pr = await protocolLib.protocolOAuthCodex({
+              email: target, password: account.password, totpSecret: account.secret,
+              proxy, timeoutSec: st.protocolTimeoutSec, pythonPath: st.protocolPython,
+              onLog: (m) => sub2Event('   [纯协议] ' + m), onSpawn: trackProc,
+            });
+            if (EXPORT.cancel) return;
+            if (!pr.ok || !pr.tokens || !pr.tokens.access_token) throw new Error(pr.message || '纯协议 OAuth 失败');
+            const tk = pr.tokens;
+            store.saveToken(target, { accessToken: tk.access_token, refreshToken: tk.refresh_token, idToken: tk.id_token || '', planType: tk.plan_type || '', source: 'protocol_oauth' });
+            acc = buildAccountObj(tk, target, true);
             planInfo = sub2apiConv.planInfoFromTokens(tk);
             exp = Number((sub2apiConv.decodeJwtPayload(tk.access_token) || {}).exp || 0);
+            hasRefresh = !!tk.refresh_token;
+          } else if (mode === 'oauth') {
+            sub2Event('▶ ' + target + '：Codex OAuth 授权（第 ' + attempt + ' 次）…');
+            const r = await captureCodexOAuth({ email: target, password: account.password, secret: account.secret }, ctl, oauthLib);
+            if (EXPORT.cancel) return;
+            const tk = r.tokens || {};
+            if (tk.access_token || tk.refresh_token) {
+              store.saveToken(target, { accessToken: tk.access_token, refreshToken: tk.refresh_token, idToken: tk.id_token || '', source: 'oauth_export' });
+            }
+            acc = buildAccountObj(tk, target, true);
+            planInfo = sub2apiConv.planInfoFromTokens(tk);
+            exp = Number((sub2apiConv.decodeJwtPayload(tk.access_token) || {}).exp || 0);
+            hasRefresh = !!tk.refresh_token;
           } else {
             sub2Event('▶ ' + target + '：登录并读取 Web session（第 ' + attempt + ' 次）…');
             const r = await captureWebSession({ email: target, password: account.password, secret: account.secret }, ctl);
+            if (EXPORT.cancel) return;
             const sess = r.session || {};
-            acc = sub2apiConv.buildSub2apiAccount(sess, { name: target });
+            acc = buildAccountObj(sess, target, false);
             planInfo = sub2apiConv.planInfoFromSession(sess);
             exp = Number((sub2apiConv.decodeJwtPayload(sess.accessToken) || {}).exp || 0);
             if (!exp || exp <= nowSec()) throw new Error('拿到的 accessToken 已过期或没有 exp');
           }
-          accountsOut.push(acc);
-          try { store.addOrUpdate({ email: target, password: account.password, planType: planInfo.planType, planExpiresAt: planInfo.planExpiresAt }); } catch {}
-          EXPORT.done++; EXPORT.succeeded++;
-          EXPORT.results.push({ email: target, ok: true, mode, plan: (acc.credentials || {}).plan_type || '', expiresAt: exp ? new Date(exp * 1000).toISOString() : '', hasRefresh: !!acc.credentials.refresh_token });
-          store.markExported(target, { mode });
-          successes.push({ email: target, account: acc });
-          sub2Event('✓ ' + target + '：账号已生成（计划 ' + (acc.credentials || {}).plan_type + '，refresh_token=' + (acc.credentials.refresh_token ? '有' : '无') + '）');
+          recordOk(target, acc, planInfo, exp, hasRefresh);
+          sub2Event('✓ ' + target + '：账号已生成（格式 ' + format + '，计划 ' + (planInfo.planType || '未知') + '，refresh_token=' + (hasRefresh ? '有' : '无') + '）');
           lastErr = '';
           break;
         } catch (e) {
+          if (EXPORT.cancel || (e && e.cancelled)) return;
           lastErr = String(e && e.message || e);
           sub2Event('   第 ' + attempt + ' 次失败：' + lastErr.split('\n')[0].slice(0, 200));
           await sleep(800);
+        } finally {
+          EXPORT_CTLS.delete(ctl);
         }
       }
-      if (lastErr) return recordFail(target, lastErr);
+      if (lastErr && !EXPORT.cancel) return recordFail(target, lastErr);
       sub2Event('进度：' + EXPORT.done + ' / ' + EXPORT.total + '（成功 ' + EXPORT.succeeded + '，失败 ' + EXPORT.failed + '）');
     };
     next();
@@ -1446,11 +1622,10 @@ async function runExportPool(emails, mode, split) {
   let fileName = '';
   if (accountsOut.length) {
     if (split) {
-      // 每个账号单独一个 JSON 文件
       const files = [];
       const used = new Set();
       for (const s of successes) {
-        let name = writeExportFile([s.account], mode, s.email);
+        let name = writeExportFile([s.account], mode, s.email, format);
         let n = 1;
         while (used.has(name)) { n++; name = name.replace(/(\.json)$/, '-' + n + '$1'); }
         used.add(name); files.push(name);
@@ -1460,14 +1635,15 @@ async function runExportPool(emails, mode, split) {
       EXPORT.file = fileName;
       sub2Event('已生成 ' + files.length + ' 个文件（每个账号单独一个）：' + files.join(', '));
     } else {
-      const single = emails.length === 1 ? accountsOut[0].credentials.email || emails[0] : '';
-      fileName = writeExportFile(accountsOut, mode, single);
+      const firstEmail = (accountsOut[0].credentials && accountsOut[0].credentials.email) || accountsOut[0].email || emails[0];
+      const single = emails.length === 1 ? firstEmail : '';
+      fileName = writeExportFile(accountsOut, mode, single, format);
       EXPORT.files = [fileName];
       EXPORT.file = fileName;
       sub2Event('已生成文件：' + fileName + '（' + accountsOut.length + ' 个账号）');
     }
   } else {
-    sub2Event('没有成功生成任何账号');
+    sub2Event(EXPORT.cancel ? '导出已停止，未生成文件' : '没有成功生成任何账号');
   }
   EXPORT.running = false; EXPORT.finishedAt = Date.now(); EXPORT.active = 0;
   S.sub2ExportBusy = false;
@@ -2588,6 +2764,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && u.pathname === '/api/vault/check-alive') return await handleVaultCheckAlive(req, res);
     if (req.method === 'POST' && u.pathname === '/api/vault/check-alive/stop') return await handleVaultCheckAliveStop(req, res);
     if (req.method === 'POST' && u.pathname === '/api/sub2api/export') return await handleSub2Export(req, res);
+    if (req.method === 'POST' && u.pathname === '/api/sub2api/stop') return await handleSub2Stop(req, res);
     if (req.method === 'GET' && u.pathname === '/api/sub2api/status') return await handleSub2Status(req, res);
     if (req.method === 'GET' && u.pathname === '/api/sub2api/events') return await handleSub2Events(req, res, u);
     if (req.method === 'GET' && u.pathname === '/api/sub2api/download') return await handleSub2Download(req, res, u);

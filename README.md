@@ -18,6 +18,12 @@ Windows 本地工具。给一个 ChatGPT 账号的邮箱、密码和当前 2FA �
 
 ## 本版新增与修复
 
+### v1.5.0（导出复用缓存与单号浏览器 + Cockpit JSON + 纯协议 OAuth + 修复 login_with 白屏）
+
+- **三级导出复用（免重复登录）**：导出优先级为 **① 复用本地缓存 Token / 静默续期 `refresh_token`**（0 登录）→ **② 复用已打开的单账号浏览器（`ready` / `rebind_done`）或队列槽位浏览器** → **③ 独立授权**。
+- **Cockpit JSON 与纯协议 OAuth 导出**：导出页新增 **格式选择**（`sub2api JSON` / `Cockpit JSON` 扁平 `codex` 格式，含 `id_token`）、**引擎选择**（`无痕 Chrome` / `纯协议 oauth_codex`），并新增 **「停止导出」** 按钮；同时修复单文件拆分参数 `split` 之前传布尔值导致始终合并的问题。
+- **根治 `/auth/login_with` 白屏卡死**：`captureCodexOAuth()` 改为直接打开 `auth.openai.com/oauth/authorize` 完成登录授权，绕开首页跳转 `/auth/login_with`；`driveLogin()` 遇到 `/auth/login_with` 白屏时改为回首页重进，不再原地死刷。
+
 ### v1.4.1（仓库挑选弹窗 + 一键复制整行 + 批量易用性优化）
 
 - **「从仓库挑选账号」弹窗**：批量换绑邮箱和批量修改 2FA 均支持按 **搜索 / 分类 / 未换绑 / 未改 2FA / 有密钥 / 存活** 筛选勾选导入（支持覆盖或追加）；账号仓库勾选多条后也支持一键「去批量改 2FA / 去批量换绑」。

@@ -406,7 +406,7 @@ def _probe_with_access(ps, access_token: str, session_token: str = "") -> tuple[
     return plan_type, active_until
 
 
-def _refresh_oauth_token(ps, refresh_token: str) -> tuple[str, str]:
+def _refresh_oauth_token_full(ps, refresh_token: str) -> dict:
     from gpt2fa.protocol_login import ProtocolError
 
     resp = ps.post(
@@ -432,10 +432,16 @@ def _refresh_oauth_token(ps, refresh_token: str) -> tuple[str, str]:
     except Exception as exc:
         raise ProtocolError(f"OAuth token 响应异常: {exc}", code="invalid_json", retryable=False) from exc
     access = str(data.get("access_token") or "").strip()
+    id_tok = str(data.get("id_token") or "").strip()
     new_rt = str(data.get("refresh_token") or refresh_token).strip()
     if not access:
         raise ProtocolError("OAuth 未返回 access_token", code="invalid_grant", retryable=False)
-    return access, new_rt
+    return {"access_token": access, "id_token": id_tok, "refresh_token": new_rt}
+
+
+def _refresh_oauth_token(ps, refresh_token: str) -> tuple[str, str]:
+    data = _refresh_oauth_token_full(ps, refresh_token)
+    return data["access_token"], data["refresh_token"]
 
 
 def cmd_probe_alive(payload: dict) -> int:
@@ -570,6 +576,67 @@ def cmd_probe_alive(payload: dict) -> int:
         return _result({"ok": True, "status": st, "source": "relogin", "message": msg})
 
 
+def cmd_oauth_codex(payload: dict) -> int:
+    from gpt2fa.protocol_login import ProtocolSession
+    from gpt2fa.oauth_codex import codex_oauth_login
+
+    email = str(payload.get("email") or "").strip()
+    password = str(payload.get("password") or "")
+    totp_secret = str(payload.get("totp_secret") or "").strip()
+    refresh_token = str(payload.get("refresh_token") or "").strip()
+    refresh_only = bool(payload.get("refresh_only", False))
+    proxy = str(payload.get("proxy") or "").strip()
+    timeout = _timeout(payload.get("timeout", 40))
+
+    if refresh_token:
+        try:
+            ps = ProtocolSession(proxy=proxy, timeout=timeout, log=_log)
+            tk = _refresh_oauth_token_full(ps, refresh_token)
+            return _result({
+                "ok": True,
+                "reused": True,
+                "tokens": {
+                    "access_token": tk["access_token"],
+                    "id_token": tk["id_token"],
+                    "refresh_token": tk["refresh_token"],
+                    "email": email,
+                },
+            })
+        except Exception as exc:
+            code, msg = _map_error(exc, "REFRESH_FAILED")
+            if refresh_only:
+                return _result({"ok": False, "code": code, "message": msg})
+            _log(f"缓存 refresh_token 续期失败，改为重新授权：{msg}")
+
+    if not email or not password or not totp_secret:
+        return _result({"ok": False, "code": "INVALID_INPUT", "message": "纯协议 OAuth 导出缺少邮箱、密码或 2FA 密钥"})
+
+    try:
+        res = codex_oauth_login(
+            email=email,
+            password=password,
+            totp_secret=totp_secret,
+            proxy=proxy,
+            timeout=timeout,
+            log=_log,
+        )
+        return _result({
+            "ok": True,
+            "reused": False,
+            "tokens": {
+                "access_token": str(res.get("access_token") or ""),
+                "id_token": str(res.get("id_token") or ""),
+                "refresh_token": str(res.get("refresh_token") or ""),
+                "account_id": str(res.get("account_id") or ""),
+                "email": str(res.get("email") or email),
+                "plan_type": str(res.get("plan") or ""),
+            },
+        })
+    except Exception as exc:
+        code, msg = _map_error(exc, "OAUTH_FAILED")
+        return _result({"ok": False, "code": code, "message": msg})
+
+
 COMMANDS = {
     "check": cmd_check,
     "rotate2fa": cmd_rotate2fa,
@@ -577,6 +644,7 @@ COMMANDS = {
     "rebind-resend": cmd_rebind_resend,
     "rebind-verify": cmd_rebind_verify,
     "probe-alive": cmd_probe_alive,
+    "oauth-codex": cmd_oauth_codex,
 }
 
 

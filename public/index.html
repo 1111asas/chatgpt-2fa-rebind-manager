@@ -602,18 +602,33 @@ dialog .head { overflow-wrap:anywhere }
   </section>
   <div data-page="export" id="exportLayout" hidden>
     <section class="panel" id="sub2Card">
-      <div class="head spread"><h2>导出 sub2api JSON</h2><button class="text" data-view="vault">选择账号</button></div>
+      <div class="head spread"><h2>导出授权 JSON（sub2api / Cockpit）</h2><button class="text" data-view="vault">选择账号</button></div>
       <div class="pad stack">
         <div class="stack compact"><strong id="exportCount">未选择账号</strong><div id="sub2PickBox">在账号仓库勾选要导出的账号。</div></div>
-        <label class="mode"><input type="radio" name="sub2Mode" value="oauth" checked><span>Codex OAuth<br><small>包含 refresh_token，可自动续期（推荐，保活用这个）。</small></span></label>
-        <label class="mode"><input type="radio" name="sub2Mode" value="session"><span>Web session<br><small>不含 refresh_token，约 10 天后到期需重新授权。</small></span></label>
-        <fieldset class="field" style="border:0;padding:0;margin:0"><legend class="note" style="padding:0 0 4px">导出文件方式</legend>
-          <label class="mode" style="margin-bottom:6px"><input type="radio" name="sub2Split" value="one" checked><span>合并为一个 JSON 文件（一键导出全部）<br><small>所有选中的账号打包进同一个 sub2api 导入文件。</small></span></label>
-          <label class="mode"><input type="radio" name="sub2Split" value="split"><span>每个账号单独一个 JSON 文件<br><small>账号多时文件会很多，适合「导出单个」。</small></span></label>
+        <fieldset class="field" style="border:0;padding:0;margin:0"><legend class="note" style="padding:0 0 4px">导出格式</legend>
+          <div class="fields" style="gap:10px">
+            <label class="mode"><input type="radio" name="sub2Format" value="sub2api" checked><span>sub2api JSON<br><small>支持批量合并导入 sub2api。</small></span></label>
+            <label class="mode"><input type="radio" name="sub2Format" value="cockpit"><span>Cockpit JSON<br><small>扁平 codex 格式，含 id_token。</small></span></label>
+          </div>
         </fieldset>
+        <fieldset class="field" style="border:0;padding:0;margin:0"><legend class="note" style="padding:0 0 4px">授权方式</legend>
+          <label class="mode" style="margin-bottom:6px"><input type="radio" name="sub2Mode" value="oauth" checked><span>Codex OAuth<br><small>包含 refresh_token，可自动续期（推荐，保活用这个）。</small></span></label>
+          <label class="mode"><input type="radio" name="sub2Mode" value="session"><span>Web session<br><small>不含 refresh_token，约 10 天后到期（仅 sub2api 格式可用）。</small></span></label>
+        </fieldset>
+        <fieldset class="field" style="border:0;padding:0;margin:0"><legend class="note" style="padding:0 0 4px">授权引擎（仅 OAuth）</legend>
+          <div class="fields" style="gap:10px">
+            <label class="mode"><input type="radio" name="sub2Engine" value="chrome" checked><span>无痕 Chrome<br><small>直接打开授权页（已绕开白屏中转）。</small></span></label>
+            <label class="mode"><input type="radio" name="sub2Engine" value="protocol"><span>纯协议<br><small>极速无浏览器（需干净代理）。</small></span></label>
+          </div>
+        </fieldset>
+        <fieldset class="field" style="border:0;padding:0;margin:0"><legend class="note" style="padding:0 0 4px">导出文件方式</legend>
+          <label class="mode" style="margin-bottom:6px"><input type="radio" name="sub2Split" value="one" checked><span>合并为一个 JSON 文件<br><small>多账号打包进同一个文件。</small></span></label>
+          <label class="mode"><input type="radio" name="sub2Split" value="split"><span>每个账号单独一个 JSON 文件<br><small>推荐用于 Cockpit 单号导入。</small></span></label>
+        </fieldset>
+        <label class="mode"><input type="checkbox" id="sub2ReuseCache" checked><span>优先复用本地缓存凭证 / 已打开浏览器<br><small>有未过期或可续期的缓存 Token、或当前浏览器仍登录该号时，直接导出免重登。</small></span></label>
         <div class="note" id="exportQuotaInfo">并发上限（设置里可改）：—</div>
-        <div class="note">导出会登录所选账号，保留现有 2FA 和会话。生成的 JSON 含访问凭据，请妥善保管。如果账号此刻正好在「待回传」的槽位里，会直接复用那个已登录的浏览器。</div>
-        <div class="actions"><button class="primary" id="sub2ExportBtn" disabled>开始导出</button><span class="note" id="exportHint"></span></div>
+        <div class="note">导出保留现有 2FA 和会话。生成的 JSON 含敏感访问凭据，请妥善保管。</div>
+        <div class="actions"><button class="primary" id="sub2ExportBtn" disabled>开始导出</button><button class="danger small" id="sub2StopBtn" type="button" hidden>停止导出</button><span class="note" id="exportHint"></span></div>
         <div class="note" role="status" id="sub2Msg"></div><div id="sub2Result"></div>
         <div class="spread" id="exportProgressWrap" hidden><strong id="exportProgress">0 / 0</strong><span class="note" id="exportState"></span></div>
       </div>
@@ -2267,12 +2282,25 @@ function renderExportFiles(files) {
   const list = (files || []).filter(f => !kw || emailKey(f.name).includes(kw) || (f.emails || []).some(e => emailKey(e).includes(kw)));
   $('exportFiles').innerHTML = list.map(f => {
     const emails = (f.emails || []).map(esc).join('、');
-    return `<div class="item"><span class="tag ${f.mode === 'oauth' ? 'ok' : ''}">${f.accounts || 0} 个账号</span>
+    const fmt = f.format === 'cockpit' || /^cockpit/i.test(f.name) ? 'Cockpit' : 'sub2api';
+    return `<div class="item"><span class="tag ${f.mode === 'oauth' ? 'ok' : ''}">${fmt} · ${f.accounts || 0}</span>
       <div class="grow"><code>${esc(f.name)}</code><div class="note">${esc(f.mode === 'oauth' ? 'Codex OAuth（可续期）' : 'Web session')} · ${stamp(f.mtime,true)} · ${(f.size/1024).toFixed(1)} KB${emails ? '<br>' + emails : ''}</div></div>
       <div class="actions"><button class="small" data-file="${esc(f.name)}">下载</button><button class="text danger small" data-removefile="${esc(f.name)}">删除</button></div></div>`;
   }).join('') || (`<div class="empty">${kw ? '没有匹配的导出文件' : '暂无导出文件'}</div>`);
 }
 let exportSig = '';
+function syncExportFormatUi() {
+  const fmt = (document.querySelector('input[name="sub2Format"]:checked') || {}).value || 'sub2api';
+  const sessRadio = document.querySelector('input[name="sub2Mode"][value="session"]');
+  const oauthRadio = document.querySelector('input[name="sub2Mode"][value="oauth"]');
+  if (fmt === 'cockpit' && oauthRadio) {
+    oauthRadio.checked = true;
+    if (sessRadio) sessRadio.disabled = true;
+  } else if (sessRadio && !exportBusy) {
+    sessRadio.disabled = false;
+  }
+}
+all('input[name="sub2Format"]').forEach(el => el.addEventListener('change', syncExportFormatUi));
 function showExportStatus(data) {
   exportBusy = !!data.busy;
   const ex = data.export || {};
@@ -2280,6 +2308,7 @@ function showExportStatus(data) {
   text('exportState', data.busy ? ('正在导出 ' + ex.done + ' / ' + ex.total + '（并发 ' + ex.active + '）') : '空闲');
   text('exportState2', data.busy ? ('正在导出 ' + ex.done + ' / ' + ex.total) : '空闲');
   $('exportProgressWrap').hidden = !data.busy && !ex.total;
+  if ($('sub2StopBtn')) $('sub2StopBtn').hidden = !data.busy;
   if (ex.total) {
     text('exportProgress', '已处理 ' + (ex.done || 0) + ' / ' + ex.total + ' · 成功 ' + (ex.succeeded || 0) + ' · 失败 ' + (ex.failed || 0) + ' · 并发 ' + (ex.active || 0));
   }
@@ -2293,8 +2322,9 @@ function showExportStatus(data) {
     message('sub2Msg', `导出结束：成功 ${okN} 个，失败 ${results.length - okN} 个`, okN !== results.length);
     const filesOut = ex.files || (ex.file ? [ex.file] : []);
     $('sub2Result').innerHTML = (filesOut.length ? `<details open><summary>生成文件（${filesOut.length} 个）</summary>` + filesOut.map(f => `<div class="spread" style="margin-top:4px"><code>${esc(f)}</code><button class="small" data-file="${esc(f)}">下载</button></div>`).join('') + '</details>' : '') +
-      results.map(a => `<p class="${a.ok ? 'success' : 'error'}">${esc(a.email)} · ${a.ok ? (esc(a.plan || '已导出') + ' · ' + (a.hasRefresh ? '含 refresh_token 可续期' : '无刷新令牌') + (a.reusedSlot ? ' · 复用槽位' + a.reusedSlot : '')) : esc(a.error || '失败')}</p>`).join('');
+      results.map(a => `<p class="${a.ok ? 'success' : 'error'}">${esc(a.email)} · ${a.ok ? (esc(a.plan || '已导出') + ' · ' + (a.hasRefresh ? '含 refresh_token 可续期' : '无刷新令牌') + (a.reusedCache ? ' · 复用缓存' : a.reusedSlot ? (' · 复用' + (a.reusedSlot === 'single' ? '当前浏览器' : '槽位' + a.reusedSlot)) : '')) : esc(a.error || '失败')}</p>`).join('');
   }
+  syncExportFormatUi();
   controls();
 }
 let exportDoneShown = 0;
@@ -2329,16 +2359,21 @@ async function sub2PollEvents(since) {
 $('refreshExports').onclick = loadExportStatus;
 $('exportSearch').oninput = e => { exportSearch = e.target.value.trim(); exportSig = ''; loadExportStatus(); };
 $('exportClearSearch').onclick = () => { exportSearch = ''; $('exportSearch').value = ''; exportSig = ''; loadExportStatus(); };
+if ($('sub2StopBtn')) $('sub2StopBtn').onclick = () => act('/api/sub2api/stop', {}, () => toast('已请求停止导出'));
 $('sub2ExportBtn').onclick = async () => {
   const emails = accounts.filter(a => selected.has(emailKey(a.email))).map(a => a.email);
-  const mode = document.querySelector('input[name="sub2Mode"]:checked').value;
-  const split = (document.querySelector('input[name="sub2Split"]:checked') || {}).value === 'split';
+  const format = (document.querySelector('input[name="sub2Format"]:checked') || {}).value || 'sub2api';
+  const mode = format === 'cockpit' ? 'oauth' : ((document.querySelector('input[name="sub2Mode"]:checked') || {}).value || 'oauth');
+  const engine = (document.querySelector('input[name="sub2Engine"]:checked') || {}).value || 'chrome';
+  const split = (document.querySelector('input[name="sub2Split"]:checked') || {}).value === 'split' ? 'split' : 'one';
+  const reuseCache = !!($('sub2ReuseCache') && $('sub2ReuseCache').checked);
   if (!emails.length || exporting) return;
-  if (!confirm(`确认使用 ${mode === 'oauth' ? 'Codex OAuth' : 'Web session'} 登录所选 ${emails.length} 个账号并导出？\n${split ? '每个账号单独生成一个 JSON 文件' : '合并为一个 JSON 文件'}；并发上限 ${(state.limits && state.limits.exportSlots) || 5}。\n生成的 JSON 含敏感访问凭据。`)) return;
+  const label = `${format === 'cockpit' ? 'Cockpit JSON' : 'sub2api JSON'} · ${mode === 'oauth' ? 'Codex OAuth' : 'Web session'} · ${engine === 'protocol' ? '纯协议' : '无痕 Chrome'}`;
+  if (!confirm(`确认导出所选 ${emails.length} 个账号？\n格式/引擎：${label}\n${reuseCache ? '将优先复用本地缓存凭证或已打开浏览器（免重登）。\n' : ''}${split === 'split' ? '每个账号单独生成一个 JSON 文件' : '合并为一个 JSON 文件'}。`)) return;
   exporting = true; exportDoneShown = 0; controls(); eventVersion++; statusVersion++;
   message('sub2Msg','导出任务已提交，后台并发执行中…'); text('sub2Result',''); text('sub2Log','等待导出日志…');
   try {
-    const result = await request('/api/sub2api/export',{emails,mode,split});
+    const result = await request('/api/sub2api/export',{emails,mode,split,format,engine,reuseCache});
     toast('导出已开始 · ' + result.total + ' 个账号 · 并发 ' + result.limit);
     await loadExportStatus();
     sub2PollEvents(0);
